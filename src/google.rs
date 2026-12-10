@@ -21,7 +21,8 @@ pub const UPLOAD_BASE: &str = "https://www.googleapis.com/upload/youtube/v3";
 pub const PERMISSIONS_URL: &str = "https://myaccount.google.com/connections";
 
 /// `youtube.upload` for `videos.insert`; `youtube.force-ssl` for the
-/// comment methods, which accept no other scope, and the reads.
+/// comment methods, which accept no other scope, `channels.update`, and the
+/// reads.
 pub const SCOPES: &[Scope] = &[
     Scope {
         name: "youtube.upload",
@@ -29,7 +30,8 @@ pub const SCOPES: &[Scope] = &[
     },
     Scope {
         name: "youtube.force-ssl",
-        allows: "read the channel, its videos and their comments, and reply to comments",
+        allows: "read the channel, its videos and their comments, reply to comments, and change \
+                 the channel's description and keywords (channel set)",
     },
 ];
 

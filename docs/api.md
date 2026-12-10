@@ -15,7 +15,7 @@ change as anything that alters how the CLI talks to Google.
 | Exchange | `POST https://oauth2.googleapis.com/token`, `grant_type=authorization_code`, the client id and secret in the form |
 | Renew | the same endpoint, `grant_type=refresh_token`, under the family's refresh lock |
 | Revoke | `POST https://oauth2.googleapis.com/revoke`, `token=<refresh token>` |
-| Scopes | `youtube.upload` (upload) and `youtube.force-ssl` (read the channel's videos and comments, reply) |
+| Scopes | `youtube.upload` (upload) and `youtube.force-ssl` (read the channel's videos and comments, reply, `channels.update`) |
 
 Traps:
 
@@ -41,7 +41,8 @@ Bearer`, except the upload.
 
 | Command | Calls |
 | --- | --- |
-| `channel`, `accounts list`, `auth login` | `GET channels?part=id,snippet,contentDetails,statistics&mine=true` |
+| `channel`, `accounts list`, `auth login` | `GET channels?part=id,snippet,contentDetails,statistics,brandingSettings&mine=true` |
+| `channel set` | `GET channels?…&mine=true`, `PUT channels?part=brandingSettings` with `{"id","brandingSettings":{"channel":{…}}}` (not retried), then `GET channels?…&mine=true` until it reads as sent (at most 3 reads, 2 and 4 seconds apart), also after a 5xx or a lost connection on the PUT |
 | `posts list` | `GET playlistItems?part=snippet,contentDetails&playlistId=<uploads>&maxResults=50`, then `GET videos?part=snippet,status,statistics,contentDetails,fileDetails&id=<up to 50>` |
 | `posts get` | `GET videos?…&id=<id>` |
 | `posts create` | `POST /upload/youtube/v3/videos?uploadType=resumable&part=snippet,status,paidProductPlacementDetails&notifySubscribers=…`, then `PUT <session>` pieces, then `GET videos?id=` |
@@ -117,12 +118,42 @@ Bearer`, except the upload.
 - **Counts are strings** (`"viewCount": "120"`), and a hidden count is
   absent; `hiddenSubscriberCount` hides the subscriber count.
 
+## Channel settings
+
+`channels.update` with `part=brandingSettings` (developers.google.com,
+YouTube Data API, Channels: update, and the channel resource):
+
+- **It overwrites every writable member of `brandingSettings.channel`.**
+  One the request leaves out is cleared, and a missing `defaultLanguage`
+  becomes `en`. The writable members are `description` (at most 1,000
+  characters), `keywords` (at most 500 characters together), `country`,
+  `defaultLanguage`, `trackingAnalyticsAccountId` and `unsubscribedTrailer`.
+  `channel set` reads the channel first and sends its whole
+  `brandingSettings.channel` back, less the title, with only the asked-for
+  members replaced; the rest go back exactly as read, so a member this list
+  misses survives too. The read-back compares every member sent.
+- **Keywords are one string**, separated by spaces, a keyword with a space
+  in quotation marks (`"pixel art" pixoo`). YouTube cuts them at an
+  unescaped quotation mark, so `channel set` refuses a keyword holding one.
+- **The title is not writable here**: the API ignores
+  `brandingSettings.channel.title`. It is changed in YouTube Studio.
+- **No links.** The channel's links box has no property in the Data API,
+  for reading or writing. The links that once were in the API went long
+  ago: Featured Video and Featured Website with `invideoPromotion` (removed
+  from support in 2017 and from the documentation in 2020), and
+  `featuredChannelsUrls`, `featuredChannelsTitle` and `showRelatedChannels`
+  (2021-05-12). Links are added in YouTube Studio.
+- **The banner** goes through `channelBanners.insert`; a
+  `brandingSettings` update with only `brandingSettings.image` is a 400.
+- `brandingSettings` must be updated in a request of its own, not with
+  `localizations` or `status`.
+
 ## Quota
 
 | Allowance (per project, per day) | Cost |
 | --- | --- |
 | 100 uploads (`videos.insert`'s own bucket since 2026-06-01) | 1 per upload |
-| 10,000 units for everything else | 1 per read (a list page), 50 per write (`comments.insert`) |
+| 10,000 units for everything else | 1 per read (a list page), 50 per write (`comments.insert`, `channels.update`) |
 
 Both reset at midnight Pacific time. Errors, from `error.errors[].reason`:
 

@@ -36,6 +36,13 @@ fn the_channel_reads_with_its_uploads_playlist_and_counts() {
         (c.subscribers, c.videos, c.views),
         (Some(56), Some(2), Some(1234))
     );
+    assert_eq!(c.keywords, ["pixel", "test channel"]);
+    // What `channel set` carries over: an update clears the members it
+    // leaves out.
+    assert_eq!(
+        youtube::branding::kept(&v["items"][0]),
+        ["country", "unsubscribedTrailer"]
+    );
     assert!(fixture("channels_none.json").get("items").is_none());
 }
 

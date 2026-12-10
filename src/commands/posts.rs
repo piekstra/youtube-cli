@@ -38,7 +38,7 @@ pub fn draft(a: &CreateArgs, cfg: &Config, now: jiff::Timestamp) -> Result<Draft
     let size = upload::check_file(&a.video)?;
     let caption = match (&a.caption, &a.caption_file) {
         (Some(c), _) => c.clone(),
-        (None, Some(path)) => read_caption(path)?,
+        (None, Some(path)) => read_text(path, "a caption")?,
         (None, None) => return Err(CliError::Usage("give --caption or --caption-file".into())),
     };
     let title = upload::title(a.title.as_deref(), &caption)?;
@@ -91,12 +91,13 @@ pub fn draft(a: &CreateArgs, cfg: &Config, now: jiff::Timestamp) -> Result<Draft
     })
 }
 
-fn read_caption(path: &Path) -> Result<String, CliError> {
+/// A text file of at most 64 KiB, for `what` (`a caption`) in an error.
+pub fn read_text(path: &Path, what: &str) -> Result<String, CliError> {
     let meta = std::fs::metadata(path)
         .map_err(|e| CliError::Usage(format!("cannot read {}: {e}", path.display())))?;
     if meta.len() > 64 * 1024 {
         return Err(CliError::Usage(format!(
-            "{} is larger than a caption can be",
+            "{} is larger than {what} can be",
             path.display()
         )));
     }

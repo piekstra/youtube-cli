@@ -38,6 +38,17 @@
         "subscriberCount": "56",
         "hiddenSubscriberCount": false,
         "videoCount": "2"
+      },
+      "brandingSettings": {
+        "channel": {
+          "title": "Test Channel",
+          "keywords": "pixel \"test channel\"",
+          "country": "US",
+          "unsubscribedTrailer": "vid00000001"
+        },
+        "image": {
+          "bannerExternalUrl": "https://yt3.googleusercontent.com/test-channel-banner"
+        }
       }
     }
   ]

@@ -69,6 +69,19 @@ pub struct State {
     /// A refresh answers invalid_grant.
     pub refresh_revoked: bool,
     pub quota_spent: bool,
+    /// The channel as `channels.list` serves it.
+    pub channel: Value,
+    /// Its settings before the last update, served by the next
+    /// `stale_channel_reads` reads.
+    pub previous_channel: Option<Value>,
+    pub stale_channel_reads: usize,
+    /// Every `channels.update` body.
+    pub channel_updates: Vec<Value>,
+    /// `channels.update` keeps no keywords, as for ones YouTube cut.
+    pub drop_keywords: bool,
+    /// `channels.update` answers this status instead of the channel, after
+    /// applying the change when the flag is set (a 503 that landed).
+    pub update_fails: Option<(u16, bool)>,
 }
 
 pub struct FakeGoogle {
@@ -102,6 +115,7 @@ impl FakeGoogle {
                 comments,
                 threads,
                 token: "ya29.test-access-token".into(),
+                channel: fixture("channels_mine.json")["items"][0].clone(),
                 ..State::default()
             }),
         }
@@ -258,7 +272,48 @@ impl FakeGoogle {
         match (req.method.as_str(), route) {
             ("GET", "channels") => {
                 assert_eq!(query.get("mine").map(String::as_str), Some("true"));
-                Ok(json_resp(200, fixture("channels_mine.json")))
+                let item = match st.previous_channel.clone() {
+                    Some(old) if st.stale_channel_reads > 0 => {
+                        st.stale_channel_reads -= 1;
+                        old
+                    }
+                    _ => st.channel.clone(),
+                };
+                let mut list = fixture("channels_mine.json");
+                list["items"] = json!([item]);
+                Ok(json_resp(200, list))
+            }
+            ("PUT", "channels") => {
+                // channels.update: every writable member of
+                // brandingSettings.channel is replaced by the request's, a
+                // missing one cleared and a missing language set to `en`.
+                assert_eq!(
+                    query.get("part").map(String::as_str),
+                    Some("brandingSettings")
+                );
+                let body: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+                assert_eq!(body["id"], CHANNEL);
+                st.channel_updates.push(body.clone());
+                if let Some((status, false)) = st.update_fails {
+                    return Ok(json_resp(status, json!({"error": {"code": status}})));
+                }
+                let sent = &body["brandingSettings"]["channel"];
+                let mut ch = st.channel.clone();
+                let mut b = sent.as_object().unwrap().clone();
+                b.insert("title".into(), ch["snippet"]["title"].clone());
+                if st.drop_keywords {
+                    b.remove("keywords");
+                }
+                b.entry("defaultLanguage").or_insert(json!("en"));
+                ch["brandingSettings"]["channel"] = Value::Object(b);
+                ch["snippet"]["description"] =
+                    sent.get("description").cloned().unwrap_or(json!(""));
+                let old = std::mem::replace(&mut st.channel, ch.clone());
+                st.previous_channel = Some(old);
+                if let Some((status, true)) = st.update_fails {
+                    return Ok(json_resp(status, json!({"error": {"code": status}})));
+                }
+                Ok(json_resp(200, ch))
             }
             ("GET", "playlistItems") => {
                 assert_eq!(query.get("playlistId").map(String::as_str), Some(UPLOADS));

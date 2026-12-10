@@ -34,6 +34,10 @@ pub struct ChannelInfo {
     pub videos: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub views: Option<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
 }
 
 /// The channel as an item of social/v1's `account-list/v1`. Its three
@@ -51,19 +55,26 @@ pub fn account(c: &ChannelInfo) -> Account {
     a
 }
 
+/// The parts `channels.list` reads for the channel. `brandingSettings`
+/// holds the keywords, and is what `channel set` writes back.
+pub const CHANNEL_PARTS: &str = "id,snippet,contentDetails,statistics,brandingSettings";
+
 /// `channels.list mine=true`. An account with no channel is exit 3 with a
 /// remedy: nothing can be posted until it has one.
 pub fn my_channel<T: Transport>(s: &Session<'_, T>) -> Result<ChannelInfo, CliError> {
+    channel_info(&my_channel_item(s)?)
+}
+
+/// The `channels.list mine=true` item, as YouTube sends it.
+pub fn my_channel_item<T: Transport>(s: &Session<'_, T>) -> Result<Value, CliError> {
     let v = s.get(
         "channels",
-        &[
-            ("part", "id,snippet,contentDetails,statistics".into()),
-            ("mine", "true".into()),
-        ],
+        &[("part", CHANNEL_PARTS.into()), ("mine", "true".into())],
     )?;
-    let c = v["items"]
+    v["items"]
         .as_array()
         .and_then(|i| i.first())
+        .cloned()
         .ok_or_else(|| {
             CliError::Auth("this Google account has no YouTube channel".into())
                 .because(NO_CHANNEL)
@@ -71,8 +82,18 @@ pub fn my_channel<T: Transport>(s: &Session<'_, T>) -> Result<ChannelInfo, CliEr
                     "create a channel for the account (youtube.com, Create a channel), or sign \
                      in as the account that owns the channel: `youtube auth login`",
                 )
-        })?;
-    channel_info(c)
+        })
+}
+
+/// `channels.update part=brandingSettings` with `body` (50 units). Not
+/// retried: the caller reads the channel back.
+pub fn update_branding<T: Transport>(s: &Session<'_, T>, body: &Value) -> Result<Value, CliError> {
+    s.write(
+        "PUT",
+        "channels",
+        &[("part", "brandingSettings".into())],
+        body,
+    )
 }
 
 pub fn channel_info(c: &Value) -> Result<ChannelInfo, CliError> {
@@ -80,6 +101,7 @@ pub fn channel_info(c: &Value) -> Result<ChannelInfo, CliError> {
     let uploads = text(&c["contentDetails"]["relatedPlaylists"]["uploads"])
         .ok_or_else(|| missing("channels.list", "contentDetails.relatedPlaylists.uploads"))?;
     let hidden = c["statistics"]["hiddenSubscriberCount"] == true;
+    let branding = crate::branding::Settings::read(c);
     Ok(ChannelInfo {
         url: google::channel_url(&id),
         title: text(&c["snippet"]["title"]).unwrap_or_default(),
@@ -89,6 +111,8 @@ pub fn channel_info(c: &Value) -> Result<ChannelInfo, CliError> {
             .flatten(),
         videos: count(&c["statistics"]["videoCount"]),
         views: count(&c["statistics"]["viewCount"]),
+        description: branding.description,
+        keywords: branding.keywords,
         id,
         uploads,
     })

@@ -11,8 +11,8 @@ social commands.
 Unofficial; not affiliated with or endorsed by YouTube or Google.
 
 It acts only on the signed-in channel: it uploads to it, reads its videos
-and the comments on them, and replies as it. It does not like, follow,
-subscribe or comment anywhere else.
+and the comments on them, replies as it, and sets its description and
+keywords. It does not like, follow, subscribe or comment anywhere else.
 
 ## Commands
 
@@ -23,7 +23,8 @@ subscribe or comment anywhere else.
 | `auth logout [--keep-grant] [--forget]` | Remove the sign-in and revoke it at Google | `auth-logout/v1` |
 | `auth set-client --json-stdin` | Store the OAuth client from Google's JSON file | `auth-set-client/v1` |
 | `auth key` | Read the vault's key from the Keychain and say whether macOS asked | `auth-key/v1` |
-| `channel` | The channel's id, handle, address and counts | `channel/v1` |
+| `channel [show]` | The channel's id, handle, address, description, keywords and counts | `channel/v1` |
+| `channel set --description-file <F> [--keyword K]…` | Change the channel's description, keywords or default language, keeping its other settings | `channel-update/v1` |
 | `accounts list` | The channel as a `social/v1` account | `account-list/v1` |
 | `posts create <VIDEO> --caption …` | Upload a video, now or scheduled | `post-create/v1` |
 | `posts list [--limit N] [--since D] [--until D]` | The channel's videos, newest first, with counts | `post-list/v1` |
@@ -40,10 +41,10 @@ subscribe or comment anywhere else.
 | `self-update`, `completions`, `info` | The family's standard commands | |
 
 Every command takes `--json` and prints one JSON document. Every write
-(`posts create`, `comments reply`, `posts forget`, `api` with a method other
-than GET) asks first, takes `--force` to skip the question, and exits 6
-when it cannot ask. `posts create`, `comments reply` and `posts forget` take
-`--dry-run`. Exit codes: 0 ok, 1 other, 2 usage, 3 auth, 4 not found,
+(`posts create`, `comments reply`, `channel set`, `posts forget`, `api` with
+a method other than GET) asks first, takes `--force` to skip the question,
+and exits 6 when it cannot ask. `posts create`, `comments reply`, `channel
+set` and `posts forget` take `--dry-run`. Exit codes: 0 ok, 1 other, 2 usage, 3 auth, 4 not found,
 5 upstream (YouTube, the network, the quota), 6 confirmation required.
 
 ## Owner steps
@@ -124,6 +125,30 @@ youtube posts create short.mp4 --caption "Hearth" --privacy public --dry-run --j
   video's id, its address (`/shorts/<id>` for a Short) and its status:
   `processing`, `published`, `private` or `scheduled`.
 
+## The channel's description
+
+```sh
+youtube channel                                   # what it holds now
+youtube channel set --description-file bio.txt \
+  --keyword "pixel art" --keyword pixoo --dry-run # what would change
+youtube channel set --description-file bio.txt \
+  --keyword "pixel art" --keyword pixoo           # asks, sends, reads back
+```
+
+- `channel set` reads the channel, asks, sends `channels.update` (50
+  units), and reads the channel back until every setting shows what was
+  sent. A run that would change nothing asks nothing and sends nothing. A
+  write whose answer fails with a 5xx or a lost connection is read back too,
+  to say whether it landed. `--keyword` replaces every keyword;
+  `--no-keywords` removes them.
+- YouTube clears any setting an update leaves out, so every setting not
+  being changed goes back exactly as YouTube sent it (the country, the
+  trailer for visitors, the Analytics id, and any it adds). It also sets the
+  default language to `en` when an update names none: a channel without one
+  gets `en` unless `--language` names another.
+- The title, the links box, the banner and the picture are not in the Data
+  API's update: set them in YouTube Studio.
+
 ## Comments
 
 ```sh
@@ -160,6 +185,16 @@ The `social/v1` profile. Every document reads back through
 | `comment-reply/v1` | `platform`, `post_id`, `comment_id`, `reply_id`, `text`, `url`, `dry_run`; YouTube adds `parent_id`, `in_reply_to`, `created_at`, `held_for_review` |
 | `post-create/v1` | `platform`, `id`, `url`, `status` (`scheduled`, `private`, `published`, `processing` or `dry_run`), `dry_run`, `scheduled_at`, `caption`, `video`; YouTube adds `title`, `privacy`, `visibility`, `upload_status`, `resumed`, `verified`, `sha256` |
 | `account/v1`, the items of `account-list/v1` | `platform`, `id`, `name`, `handle`, `url`, `followers`, `following`, `posts`; YouTube adds `views` |
+
+`channel set` prints `channel-update/v1`, which is this CLI's own and not part
+of `social/v1`: `channel_id`, `title`, `url`, `status` (`dry_run`,
+`unchanged` or `updated`), `dry_run`, `changed`, `before` and `after`
+(`description`, `keywords`, `default_language`), `kept` (the settings sent
+back as they were), `units`, and after a write `verified`. When the channel
+reads back different it adds `read_back` (the three as read) and
+`mismatched` (each setting that differs, with what was `sent` and what was
+`read`), and exits 5. When YouTube's answer to the write failed but the
+change landed, it adds `write_error`.
 
 Ids are strings and times RFC 3339 in UTC. An optional field is left out,
 never `null`, except the counts: a post's five counts, an account's three
