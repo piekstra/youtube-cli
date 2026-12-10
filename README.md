@@ -183,16 +183,18 @@ The `social/v1` profile. Every document reads back through
 | `comment/v1`, the items of `comment-list/v1` | `platform`, `post_id`, `comment_id`, `author`, `author_id`, `text`, `created_at`, `likes`, `yours`, `url`, `answered` (left out when the thread's replies could not all be read and none of ours is among those that were), `our_reply`, `replies`, `replies_cut`, `held_for_review` |
 | `comment-unanswered/v1` | `posts_checked`, `unanswered` (`platform`, `post_id`, `post_url`, `post`, `comment_id`, `author`, `author_id`, `text`, `created_at`, `replies_cut`), `truncated`, `cut_posts`, `failed_posts`, `held_for_review` |
 | `comment-reply/v1` | `platform`, `post_id`, `comment_id`, `reply_id`, `text`, `url`, `dry_run`; YouTube adds `parent_id`, `in_reply_to`, `created_at`, `held_for_review` |
+| `post-create/v1` | `platform`, `id`, `url`, `status` (`scheduled`, `private`, `published`, `processing` or `dry_run`), `dry_run`, `scheduled_at`, `caption`, `video`; YouTube adds `title`, `privacy`, `visibility`, `upload_status`, `resumed`, `verified`, `sha256` |
+| `account/v1`, the items of `account-list/v1` | `platform`, `id`, `name`, `handle`, `url`, `followers`, `following`, `posts`; YouTube adds `views` |
 
 `channel set` prints `channel-update/v1`, which is this CLI's own and not part
 of `social/v1`: `channel_id`, `title`, `url`, `status` (`dry_run`,
 `unchanged` or `updated`), `dry_run`, `changed`, `before` and `after`
 (`description`, `keywords`, `default_language`), `kept` (the settings sent
 back as they were), `units`, and after a write `verified`. When the channel
-reads back different it adds `read_back` and `mismatched`, and exits 5; when
-YouTube's answer to the write failed but the change landed, `write_error`.
-| `post-create/v1` | `platform`, `id`, `url`, `status` (`scheduled`, `private`, `published`, `processing` or `dry_run`), `dry_run`, `scheduled_at`, `caption`, `video`; YouTube adds `title`, `privacy`, `visibility`, `upload_status`, `resumed`, `verified`, `sha256` |
-| `account/v1`, the items of `account-list/v1` | `platform`, `id`, `name`, `handle`, `url`, `followers`, `following`, `posts`; YouTube adds `views` |
+reads back different it adds `read_back` (the three as read) and
+`mismatched` (each setting that differs, with what was `sent` and what was
+`read`), and exits 5. When YouTube's answer to the write failed but the
+change landed, it adds `write_error`.
 
 Ids are strings and times RFC 3339 in UTC. An optional field is left out,
 never `null`, except the counts: a post's five counts, an account's three

@@ -235,7 +235,7 @@ pub fn set_doc<T: Transport>(
     // The read-back, a little later when YouTube still serves the old
     // settings; also after a write that failed in a way that may have
     // landed, to say which it was.
-    let mut read: Option<(Settings, Vec<String>)> = None;
+    let mut read: Option<(Settings, Vec<String>, Value)> = None;
     let mut read_failed = None;
     for wait in std::iter::once(0).chain(READ_BACK_WAITS) {
         if wait > 0 {
@@ -252,7 +252,7 @@ pub fn set_doc<T: Transport>(
                     }
                 }
                 let done = differ.is_empty();
-                read = Some((got, differ));
+                read = Some((got, differ, back));
                 if done {
                     break;
                 }
@@ -263,10 +263,10 @@ pub fn set_doc<T: Transport>(
             }
         }
     }
-    let verified = read.as_ref().is_some_and(|(_, d)| d.is_empty());
+    let verified = read.as_ref().is_some_and(|(_, d, _)| d.is_empty());
     doc["units"] = json!(units);
     if let (Some(e), false) = (&write_failed, verified) {
-        if read.as_ref().is_some_and(|(got, _)| *got == before) {
+        if read.as_ref().is_some_and(|(got, _, _)| *got == before) {
             // It reads as it was: the write did not land.
             return Err(CliError::Upstream(e.message().to_string()).with_remedy(
                 "the channel reads back as it was, so nothing changed; run it again",
@@ -293,9 +293,20 @@ pub fn set_doc<T: Transport>(
             "the change was sent, but reading the channel back failed: {}",
             e.message()
         )),
-        (None, Some((got, differ))) => {
+        (None, Some((got, differ, back))) => {
             doc["read_back"] = to_json(&got)?;
-            doc["mismatched"] = json!(differ);
+            let sent = &body["brandingSettings"]["channel"];
+            let read = &back["brandingSettings"]["channel"];
+            doc["mismatched"] = differ
+                .iter()
+                .map(|m| {
+                    (
+                        m.clone(),
+                        json!({"sent": sent[m.as_str()], "read": read[m.as_str()]}),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into();
             CliError::Upstream(format!(
                 "the change was sent, but the channel reads back with a different {}",
                 differ.join(", ")
@@ -304,8 +315,8 @@ pub fn set_doc<T: Transport>(
         (None, None) => CliError::Upstream("the channel did not read back".into()),
     }
     .with_remedy(format!(
-        "`{BIN} channel` shows what the channel holds now; `read_back` and `mismatched` in \
-         --json say what differed"
+        "`mismatched` in --json gives what was sent and what reads back for each setting \
+         that differs; `{BIN} channel` shows the description and keywords now"
     ));
     Ok((doc, Some(e)))
 }

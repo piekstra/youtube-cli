@@ -726,7 +726,10 @@ fn a_channel_change_that_reads_back_late_or_different_says_so() {
     assert_eq!(doc["status"], "updated");
     assert_eq!(doc["verified"], false);
     assert_eq!(doc["read_back"]["keywords"], serde_json::json!([]));
-    assert_eq!(doc["mismatched"], serde_json::json!(["keywords"]));
+    assert_eq!(
+        doc["mismatched"],
+        serde_json::json!({"keywords": {"sent": "pixoo", "read": null}})
+    );
     let e = failure.unwrap();
     assert_eq!(e.exit_code(), 5);
     assert!(e.message().contains("keywords"), "{}", e.message());
