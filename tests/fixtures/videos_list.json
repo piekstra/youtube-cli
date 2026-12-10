@@ -1,0 +1,177 @@
+{
+  "kind": "youtube#videoListResponse",
+  "etag": "test-etag",
+  "items": [
+    {
+      "kind": "youtube#video",
+      "etag": "test-etag",
+      "id": "vid00000002",
+      "snippet": {
+        "publishedAt": "2026-12-05T18:00:00Z",
+        "channelId": "UCtestchannel00000000001",
+        "title": "Test short two",
+        "description": "Second test caption.\n#pixoo",
+        "thumbnails": {
+          "default": {
+            "url": "https://i.ytimg.com/vi/vid00000002/default.jpg",
+            "width": 120,
+            "height": 90
+          }
+        },
+        "channelTitle": "Test Channel",
+        "categoryId": "22",
+        "liveBroadcastContent": "none",
+        "defaultLanguage": "en",
+        "localized": {
+          "title": "Test short two",
+          "description": "Second test caption.\n#pixoo"
+        },
+        "defaultAudioLanguage": "en",
+        "tags": [
+          "pixoo",
+          "test"
+        ]
+      },
+      "contentDetails": {
+        "duration": "PT12S",
+        "dimension": "2d",
+        "definition": "hd",
+        "caption": "false",
+        "licensedContent": false,
+        "contentRating": {},
+        "projection": "rectangular"
+      },
+      "status": {
+        "uploadStatus": "processed",
+        "privacyStatus": "public",
+        "license": "youtube",
+        "embeddable": true,
+        "publicStatsViewable": true,
+        "madeForKids": false,
+        "selfDeclaredMadeForKids": false,
+        "containsSyntheticMedia": false
+      },
+      "statistics": {
+        "viewCount": "120",
+        "likeCount": "9",
+        "favoriteCount": "0",
+        "commentCount": "4"
+      },
+      "fileDetails": {
+        "fileName": "test.mp4",
+        "fileSize": "900000",
+        "fileType": "video",
+        "container": "mov",
+        "videoStreams": [
+          {
+            "widthPixels": 1080,
+            "heightPixels": 1920,
+            "frameRateFps": 30,
+            "aspectRatio": 0.5625,
+            "codec": "h264",
+            "bitrateBps": "600000",
+            "rotation": "none",
+            "vendor": "test"
+          }
+        ],
+        "audioStreams": [
+          {
+            "channelCount": 2,
+            "codec": "aac",
+            "bitrateBps": "128000",
+            "vendor": "test"
+          }
+        ],
+        "durationMs": "12000",
+        "bitrateBps": "728000",
+        "creationTime": "2026-12-05T18:00:00Z"
+      }
+    },
+    {
+      "kind": "youtube#video",
+      "etag": "test-etag",
+      "id": "vid00000001",
+      "snippet": {
+        "publishedAt": "2026-12-01T18:00:00Z",
+        "channelId": "UCtestchannel00000000001",
+        "title": "Test short one",
+        "description": "First test caption.",
+        "thumbnails": {
+          "default": {
+            "url": "https://i.ytimg.com/vi/vid00000001/default.jpg",
+            "width": 120,
+            "height": 90
+          }
+        },
+        "channelTitle": "Test Channel",
+        "categoryId": "22",
+        "liveBroadcastContent": "none",
+        "defaultLanguage": "en",
+        "localized": {
+          "title": "Test short one",
+          "description": "First test caption."
+        },
+        "defaultAudioLanguage": "en"
+      },
+      "contentDetails": {
+        "duration": "PT15S",
+        "dimension": "2d",
+        "definition": "hd",
+        "caption": "false",
+        "licensedContent": false,
+        "contentRating": {},
+        "projection": "rectangular"
+      },
+      "status": {
+        "uploadStatus": "processed",
+        "privacyStatus": "private",
+        "license": "youtube",
+        "embeddable": true,
+        "publicStatsViewable": true,
+        "madeForKids": false,
+        "selfDeclaredMadeForKids": false,
+        "containsSyntheticMedia": false,
+        "publishAt": "2026-12-20T23:00:00Z"
+      },
+      "statistics": {
+        "viewCount": "0",
+        "likeCount": "0",
+        "favoriteCount": "0",
+        "commentCount": "0"
+      },
+      "fileDetails": {
+        "fileName": "test.mp4",
+        "fileSize": "900000",
+        "fileType": "video",
+        "container": "mov",
+        "videoStreams": [
+          {
+            "widthPixels": 1080,
+            "heightPixels": 1080,
+            "frameRateFps": 30,
+            "aspectRatio": 1.0,
+            "codec": "h264",
+            "bitrateBps": "600000",
+            "rotation": "none",
+            "vendor": "test"
+          }
+        ],
+        "audioStreams": [
+          {
+            "channelCount": 2,
+            "codec": "aac",
+            "bitrateBps": "128000",
+            "vendor": "test"
+          }
+        ],
+        "durationMs": "12000",
+        "bitrateBps": "728000",
+        "creationTime": "2026-12-01T18:00:00Z"
+      }
+    }
+  ],
+  "pageInfo": {
+    "totalResults": 2,
+    "resultsPerPage": 2
+  }
+}

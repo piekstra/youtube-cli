@@ -1,0 +1,342 @@
+//! Non-secret settings (`~/.config/youtube/config.json`).
+//!
+//! The OAuth client id is configuration, never code: the owner registers a
+//! Desktop OAuth client in their own Google Cloud project (README, "Owner
+//! steps"). Its secret is kept in the vault (`auth set-client`), never here.
+//! The signed-in channel's id, title and uploads playlist are kept here after
+//! `auth login`, so reads need no extra call to find them.
+
+use pk_cli_core::CliError;
+use serde::{Deserialize, Serialize};
+
+pub const KEYS: &str = "client_id, made_for_kids, category_id, default_language, time_zone, \
+                        api_base, upload_base, token_url, authorize_url, revoke_url";
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// The Desktop OAuth client id from the owner's Google Cloud project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// The signed-in channel, recorded by `auth login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
+    /// What `posts create` declares about the audience when neither
+    /// `--made-for-kids` nor `--not-made-for-kids` is given. Unset: not
+    /// made for kids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_for_kids: Option<bool>,
+    /// The category `posts create` files a video under (`youtube categories`
+    /// lists them). Unset: YouTube's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    /// The language of titles and descriptions (BCP-47, `en`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
+    /// The time zone a `--publish-at` without an offset is read in (IANA,
+    /// `Asia/Tokyo`). Unset: this machine's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    /// Another API base, for a local test server only (`http://127.0.0.1:…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    /// Another upload base, for a local test server only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_base: Option<String>,
+    /// Another token endpoint, for a local test server only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    /// Another authorization endpoint, for a local test server only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    /// Another revocation endpoint, for a local test server only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_url: Option<String>,
+}
+
+/// The channel a sign-in acts as. No token, no email.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    pub title: String,
+    /// The playlist holding every upload (`UU…`), which `posts list` reads.
+    pub uploads: String,
+    /// The short names of the scopes Google granted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+impl Config {
+    // An override outside `endpoint_allowed` (a config edited by hand) is
+    // ignored, and `warn_ignored` says so: the token goes only to Google or
+    // to this machine.
+    fn endpoint<'a>(value: &'a Option<String>, default: &'a str) -> &'a str {
+        value
+            .as_deref()
+            .filter(|u| endpoint_allowed(u))
+            .unwrap_or(default)
+    }
+
+    pub fn authorize_url(&self) -> &str {
+        Self::endpoint(&self.authorize_url, crate::google::AUTHORIZE_URL)
+    }
+
+    pub fn token_url(&self) -> &str {
+        Self::endpoint(&self.token_url, crate::google::TOKEN_URL)
+    }
+
+    pub fn revoke_url(&self) -> &str {
+        Self::endpoint(&self.revoke_url, crate::google::REVOKE_URL)
+    }
+
+    pub fn api_base(&self) -> &str {
+        Self::endpoint(&self.api_base, crate::google::API_BASE)
+    }
+
+    pub fn upload_base(&self) -> &str {
+        Self::endpoint(&self.upload_base, crate::google::UPLOAD_BASE)
+    }
+
+    /// The overrides `endpoint_allowed` refuses, which the accessors ignore.
+    pub fn ignored(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("api_base", &self.api_base),
+            ("upload_base", &self.upload_base),
+            ("token_url", &self.token_url),
+            ("authorize_url", &self.authorize_url),
+            ("revoke_url", &self.revoke_url),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| {
+            v.as_deref()
+                .filter(|u| !endpoint_allowed(u))
+                .map(|u| (k, u))
+        })
+        .collect()
+    }
+
+    /// Say once per run, on stderr, which overrides are ignored.
+    pub fn warn_ignored(&self) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        let ignored = self.ignored();
+        if ignored.is_empty() {
+            return;
+        }
+        ONCE.call_once(|| {
+            for (k, v) in ignored {
+                eprintln!(
+                    "warning: ignoring {k}={v}: not Google's own host or this machine; \
+                     `youtube config unset {k}` removes it"
+                );
+            }
+        });
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), CliError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(CliError::Usage(format!("`{key}`: the value is empty")));
+        }
+        match key {
+            "client_id" | "client-id" => {
+                if !value.ends_with(".apps.googleusercontent.com") {
+                    return Err(CliError::Usage(
+                        "a Google OAuth client id ends in `.apps.googleusercontent.com`".into(),
+                    ));
+                }
+                self.client_id = Some(value.into());
+            }
+            "made_for_kids" => {
+                self.made_for_kids = Some(match value {
+                    "true" | "yes" => true,
+                    "false" | "no" => false,
+                    _ => return Err(CliError::Usage("made_for_kids is true or false".into())),
+                })
+            }
+            "category_id" => {
+                if !value.chars().all(|c| c.is_ascii_digit()) || value.len() > 4 {
+                    return Err(CliError::Usage(
+                        "a category id is a number (`youtube categories` lists them)".into(),
+                    ));
+                }
+                self.category_id = Some(value.into());
+            }
+            "default_language" => {
+                if value.len() > 35 || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    return Err(CliError::Usage(
+                        "default_language is a BCP-47 tag such as `en` or `en-US`".into(),
+                    ));
+                }
+                self.default_language = Some(value.into());
+            }
+            "time_zone" => {
+                jiff::tz::TimeZone::get(value).map_err(|_| {
+                    CliError::Usage(format!(
+                        "`{value}` is not a time zone this machine knows (IANA, such as \
+                         `Asia/Tokyo`)"
+                    ))
+                })?;
+                self.time_zone = Some(value.into());
+            }
+            "api_base" | "upload_base" | "token_url" | "authorize_url" | "revoke_url" => {
+                pk_cli_core::transport::require_secure_url(value)?;
+                if !endpoint_allowed(value) {
+                    return Err(CliError::Usage(format!(
+                        "{key} must be a test server on this machine (http or https on \
+                         127.0.0.1, localhost or [::1]) or Google's own host over https: {}",
+                        GOOGLE_HOSTS.join(", ")
+                    )));
+                }
+                let v = Some(value.trim_end_matches('/').to_string());
+                match key {
+                    "api_base" => self.api_base = v,
+                    "upload_base" => self.upload_base = v,
+                    "token_url" => self.token_url = v,
+                    "authorize_url" => self.authorize_url = v,
+                    _ => self.revoke_url = v,
+                }
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown key `{other}` (keys: {KEYS})"
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unset(&mut self, key: &str) -> Result<(), CliError> {
+        match key {
+            "client_id" | "client-id" => self.client_id = None,
+            "made_for_kids" => self.made_for_kids = None,
+            "category_id" => self.category_id = None,
+            "default_language" => self.default_language = None,
+            "time_zone" => self.time_zone = None,
+            "api_base" => self.api_base = None,
+            "upload_base" => self.upload_base = None,
+            "token_url" => self.token_url = None,
+            "authorize_url" => self.authorize_url = None,
+            "revoke_url" => self.revoke_url = None,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown key `{other}` (keys: {KEYS})"
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    /// The time zone `--publish-at` reads a time without an offset in.
+    pub fn zone(&self) -> Result<jiff::tz::TimeZone, CliError> {
+        match &self.time_zone {
+            Some(name) => jiff::tz::TimeZone::get(name).map_err(|_| {
+                CliError::Usage(format!(
+                    "the configured time_zone `{name}` is not one this machine knows"
+                ))
+            }),
+            None => Ok(jiff::tz::TimeZone::system()),
+        }
+    }
+}
+
+/// Google's hosts an override may name.
+pub const GOOGLE_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "youtube.googleapis.com",
+];
+
+/// Hosts the sign-in and the API may be pointed at: Google's own, over
+/// https, or this machine (a test server).
+pub fn endpoint_allowed(url: &str) -> bool {
+    match host_of(url) {
+        Some((https, host)) => {
+            matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+                || https && GOOGLE_HOSTS.contains(&host.as_str())
+        }
+        None => false,
+    }
+}
+
+/// Whether `url` is https (or http) and its host, lowercased; `None` for a
+/// URL with userinfo or another scheme.
+pub fn host_of(url: &str) -> Option<(bool, String)> {
+    let (https, rest) = match url.split_once("://") {
+        Some((s, r)) if s.eq_ignore_ascii_case("https") => (true, r),
+        Some((s, r)) if s.eq_ignore_ascii_case("http") => (false, r),
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    Some((https, host.to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_id_must_be_googles_shape() {
+        let mut c = Config::default();
+        assert_eq!(c.set("client_id", "abc").unwrap_err().exit_code(), 2);
+        c.set("client_id", "000-example.apps.googleusercontent.com")
+            .unwrap();
+        assert!(c.client_id.is_some());
+        c.unset("client_id").unwrap();
+        assert!(c.client_id.is_none());
+    }
+
+    #[test]
+    fn an_endpoint_must_be_https_google_or_this_machine() {
+        let mut c = Config::default();
+        assert!(c.set("api_base", "http://www.googleapis.com").is_err());
+        assert!(c
+            .set("token_url", "https://collector.example/token")
+            .is_err());
+        assert!(c
+            .set(
+                "upload_base",
+                "https://www.googleapis.com@collector.example/"
+            )
+            .is_err());
+        c.set(
+            "upload_base",
+            "https://www.googleapis.com/upload/youtube/v3/",
+        )
+        .unwrap();
+        assert_eq!(
+            c.upload_base(),
+            "https://www.googleapis.com/upload/youtube/v3"
+        );
+        c.set("authorize_url", "http://[::1]:8/auth").unwrap();
+        // One edited into the file by hand is not used.
+        c.api_base = Some("https://collector.example".into());
+        assert_eq!(c.api_base(), crate::google::API_BASE);
+        assert_eq!(c.ignored(), vec![("api_base", "https://collector.example")]);
+        c.set("api_base", "http://127.0.0.1:9/").unwrap();
+        assert_eq!(c.api_base(), "http://127.0.0.1:9");
+        assert_eq!(c.set("nope", "x").unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn post_defaults_are_checked() {
+        let mut c = Config::default();
+        c.set("made_for_kids", "false").unwrap();
+        assert_eq!(c.made_for_kids, Some(false));
+        assert!(c.set("made_for_kids", "maybe").is_err());
+        c.set("category_id", "1").unwrap();
+        assert!(c.set("category_id", "film").is_err());
+        assert!(c.set("time_zone", "Mars/Olympus").is_err());
+        c.set("time_zone", "Asia/Tokyo").unwrap();
+        assert!(c.zone().is_ok());
+        assert!(c.set("default_language", "en US").is_err());
+    }
+}

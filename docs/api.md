@@ -1,0 +1,146 @@
+# How youtube talks to Google
+
+What the CLI sends, what comes back, and the traps. Researched 2026-12-09
+from the YouTube Data API v3 reference and revision history, Google's OAuth
+2.0 documentation and Google Auth Platform's help. Not yet exercised
+against a live channel: the tests run against `tests/support` serving
+`tests/fixtures`, which follow the reference. Change this file in the same
+change as anything that alters how the CLI talks to Google.
+
+## Sign-in
+
+| Step | Request |
+| --- | --- |
+| Authorize | `https://accounts.google.com/o/oauth2/v2/auth`, a Desktop client, PKCE S256, `state`, a loopback redirect to `http://127.0.0.1:<port>`, `access_type=offline`, `prompt=consent` |
+| Exchange | `POST https://oauth2.googleapis.com/token`, `grant_type=authorization_code`, the client id and secret in the form |
+| Renew | the same endpoint, `grant_type=refresh_token`, under the family's refresh lock |
+| Revoke | `POST https://oauth2.googleapis.com/revoke`, `token=<refresh token>` |
+| Scopes | `youtube.upload` (upload) and `youtube.force-ssl` (read the channel's videos and comments, reply) |
+
+Traps:
+
+- **No refresh token without `prompt=consent`.** Google sends one only on
+  the first consent for a client unless asked again. `auth login` asks every
+  time and refuses an answer without one.
+- **Testing mode ends sign-ins after 7 days.** An External app left in
+  Testing gets refresh tokens that expire 7 days after consent; renewal then
+  answers `invalid_grant`. The Personal user type, or External set to In
+  production, avoids it (README, Owner steps).
+- **Scopes can be unticked.** Google's page lets the person grant only some
+  of the scopes. `auth login` checks the granted `scope` and refuses a
+  partial grant.
+- **The out-of-band flow is gone**; the loopback redirect is still supported
+  for Desktop clients.
+- **A Brand Account channel** is chosen on Google's page, after the Google
+  account. Whether the Personal user type can authorize one is unconfirmed.
+
+## Calls
+
+All under `https://www.googleapis.com/youtube/v3` with `Authorization:
+Bearer`, except the upload.
+
+| Command | Calls |
+| --- | --- |
+| `channel`, `accounts list`, `auth login` | `GET channels?part=id,snippet,contentDetails,statistics&mine=true` |
+| `posts list` | `GET playlistItems?part=snippet,contentDetails&playlistId=<uploads>&maxResults=50`, then `GET videos?part=snippet,status,statistics,contentDetails,fileDetails&id=<up to 50>` |
+| `posts get` | `GET videos?…&id=<id>` |
+| `posts create` | `POST /upload/youtube/v3/videos?uploadType=resumable&part=snippet,status,paidProductPlacementDetails&notifySubscribers=…`, then `PUT <session>` pieces, then `GET videos?id=` |
+| `comments list` | `GET commentThreads?part=snippet,replies&videoId=<id>&maxResults=100&textFormat=plainText&order=time`, and `GET comments?part=snippet&parentId=<thread>` for a thread with more replies than were sent |
+| `comments unanswered` | `GET commentThreads?…&allThreadsRelatedToChannelId=<channel>`, the same with `moderationStatus=heldForReview`, `comments?parentId=` as above, `videos?id=` for titles |
+| `comments reply` | `GET comments?id=<comment>`, `GET commentThreads?id=<thread>`, `GET comments?parentId=<thread>` (always: see Comments), `POST comments?part=snippet` with `{"snippet":{"parentId","textOriginal"}}`, `GET comments?id=<reply>` |
+| `categories` | `GET videoCategories?part=snippet&regionCode=<CC>&hl=<lang>` |
+
+## Uploads
+
+- **Resumable protocol.** The `POST` carries the metadata and
+  `X-Upload-Content-Length` and `X-Upload-Content-Type`; the answer's
+  `Location` is the session. Pieces go as `PUT <session>` with
+  `Content-Range: bytes <from>-<to>/<total>`, in multiples of 256 KiB (the
+  CLI sends 8 MiB). `308` means "more", with `Range: bytes=0-<last>` naming
+  what arrived (no `Range` when nothing has). `200` or `201` carries the
+  video. `PUT` with `Content-Range: bytes */<total>` asks where the session
+  stands without sending bytes.
+- **A completed session still answers.** Asked again, a finished session
+  answers 200 with the video, so an answer lost after the last piece is
+  recovered with a status query rather than a second upload.
+- **404 or 410: the session is gone** (about a week old). The CLI starts a
+  new session once.
+- **The session's address is a credential** while open: the CLI keeps it in
+  the vault and sends the bearer token only to the upload endpoint's own
+  origin, whatever host the `Location` names.
+- **Retries.** A 5xx, a 429, or a dropped connection: back off, ask the
+  session, continue from there; six failures in a row stop with the rerun as
+  the remedy. Any other status stops at once.
+- **The metadata is fixed when the session opens.** A rerun with other
+  details cannot change an open upload; the ledger records a hash of the
+  metadata and refuses the mismatch.
+
+## Posting rules
+
+- **`publishAt`** works only on a private video that has never been
+  published. A time in the past publishes at once.
+- **Unverified projects** no longer have their uploads locked private
+  (revision history, 2026-11-02, reversing the rule of 2020-07-28).
+- **Title** 100 characters, **description** 5,000 bytes, **tags** 500
+  characters as YouTube counts them (a comma between tags, quotes around a
+  tag with a space). `<` and `>` are refused in titles and descriptions.
+- **Declarations.** `status.selfDeclaredMadeForKids`,
+  `status.containsSyntheticMedia` and
+  `paidProductPlacementDetails.hasPaidProductPlacement` are sent on every
+  upload; YouTube changes a field only when it is sent.
+- **Shorts** have no flag. YouTube treats a vertical or square video of 3
+  minutes or less as a Short (3 minutes since 2024-10-15). `kind` comes from
+  `fileDetails.videoStreams[0]` (width, height, rotation) and
+  `contentDetails.duration`; `fileDetails` is the owner's alone, and is
+  absent while a video is processing, so `kind` is then left out.
+- **`publishedAt`** on a private video is its upload time, so `published_at`
+  is given only for a public or unlisted one; a scheduled one has
+  `scheduled_at` from `status.publishAt`.
+
+## Comments
+
+- **Five replies at most** come with a thread (`replies` part), in no
+  documented order; `totalReplyCount` says how many there are. The rest are
+  read with `comments.list parentId=`. The CLI sorts replies oldest first.
+- **A thread's count lags a reply just sent.** Right after a
+  `comments.insert`, `totalReplyCount` and the included replies may not show
+  it yet. `comments reply` therefore reads every reply with `comments.list
+  parentId=` before sending, so the duplicate check sees the reply sent a
+  moment ago.
+- **One level.** A reply's `parentId` must be a top-level comment; replying
+  to a reply means replying under its thread.
+- **`textDisplay`** is the rendered text; with `textFormat=plainText` it is
+  plain. `textOriginal` is only guaranteed for the author's own comments.
+- **Held for review.** `moderationStatus=heldForReview` lists comments
+  YouTube held; they are not public and are approved or removed in YouTube
+  Studio. The Developer Policies ask that they be labelled as such.
+- **Counts are strings** (`"viewCount": "120"`), and a hidden count is
+  absent; `hiddenSubscriberCount` hides the subscriber count.
+
+## Quota
+
+| Allowance (per project, per day) | Cost |
+| --- | --- |
+| 100 uploads (`videos.insert`'s own bucket since 2026-06-01) | 1 per upload |
+| 10,000 units for everything else | 1 per read (a list page), 50 per write (`comments.insert`) |
+
+Both reset at midnight Pacific time. Errors, from `error.errors[].reason`:
+
+| Reason | Status | CLI |
+| --- | --- | --- |
+| `quotaExceeded` | 403 | exit 5, `quota_exceeded`, not retried |
+| `rateLimitExceeded`, `userRateLimitExceeded` | 403 | retried with backoff |
+| `uploadLimitExceeded` | 400 | exit 5, `upload_limit_exceeded` |
+| `commentsDisabled` | 403 | exit 5, `comments_disabled` |
+| `youtubeSignupRequired` | 401 | exit 3, `no_channel` |
+| `insufficientPermissions` | 403 | exit 3, `missing_scope` |
+| `authError` | 401 | renew once, then exit 3 |
+
+## Developer Policies
+
+The YouTube API Services Developer Policies ask an API client to let the
+user revoke access (`auth logout` revokes at Google), to give a privacy
+choice on upload (`--privacy` or `--publish-at` is required; there is no
+default), to label held-for-review comments, and not to keep API data
+beyond 30 days without refreshing it (the CLI keeps none; the upload ledger
+holds the file's hash, the title it was given and the video id).

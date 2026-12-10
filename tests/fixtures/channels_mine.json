@@ -1,0 +1,44 @@
+{
+  "kind": "youtube#channelListResponse",
+  "etag": "test-etag",
+  "pageInfo": {
+    "totalResults": 1,
+    "resultsPerPage": 5
+  },
+  "items": [
+    {
+      "kind": "youtube#channel",
+      "etag": "test-etag",
+      "id": "UCtestchannel00000000001",
+      "snippet": {
+        "title": "Test Channel",
+        "description": "",
+        "customUrl": "@testchannel",
+        "publishedAt": "2026-12-01T00:00:00Z",
+        "thumbnails": {
+          "default": {
+            "url": "https://yt3.ggpht.com/test-channel-avatar",
+            "width": 88,
+            "height": 88
+          }
+        },
+        "localized": {
+          "title": "Test Channel",
+          "description": ""
+        }
+      },
+      "contentDetails": {
+        "relatedPlaylists": {
+          "likes": "",
+          "uploads": "UUtestchannel00000000001"
+        }
+      },
+      "statistics": {
+        "viewCount": "1234",
+        "subscriberCount": "56",
+        "hiddenSubscriberCount": false,
+        "videoCount": "2"
+      }
+    }
+  ]
+}

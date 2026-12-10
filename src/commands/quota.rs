@@ -1,0 +1,72 @@
+//! `youtube quota`: what each command costs, from YouTube's published
+//! costs. Makes no request; YouTube reports no usage to the API.
+
+use pk_cli_core::{output, CliError};
+use serde_json::{json, Value};
+
+use crate::google::{DAILY_UNITS, DAILY_UPLOADS};
+
+/// Each command, what it calls, and about what it costs in units.
+pub const COSTS: &[(&str, &str, &str)] = &[
+    (
+        "posts create",
+        "videos.insert, videos.list",
+        "1 upload of the daily uploads, and 2 units",
+    ),
+    (
+        "posts list",
+        "playlistItems.list, videos.list",
+        "about 2 units per 50 videos",
+    ),
+    ("posts get", "videos.list", "1 unit"),
+    (
+        "comments list",
+        "commentThreads.list, comments.list",
+        "1 unit per 100 threads, and 1 per thread with more than 5 replies",
+    ),
+    (
+        "comments unanswered",
+        "commentThreads.list (twice), comments.list, videos.list",
+        "about 2 units per 100 threads, and 1 per 50 videos",
+    ),
+    (
+        "comments reply",
+        "comments.list, commentThreads.list, comments.insert",
+        "50 units, and about 4 to check and read back",
+    ),
+    ("channel, accounts list", "channels.list", "1 unit"),
+    ("categories", "videoCategories.list", "1 unit"),
+    ("auth login, auth status --check", "channels.list", "1 unit"),
+];
+
+pub fn run(json_mode: bool) -> Result<(), CliError> {
+    let rows: Vec<Value> = COSTS
+        .iter()
+        .map(|(cmd, calls, cost)| json!({"command": cmd, "calls": calls, "cost": cost}))
+        .collect();
+    let doc = json!({
+        "daily_units": DAILY_UNITS,
+        "daily_uploads": DAILY_UPLOADS,
+        "resets": "midnight Pacific time",
+        "usage_url": "https://console.cloud.google.com/apis/api/youtube.googleapis.com/quotas",
+        "commands": rows,
+    });
+    output::emit(json_mode, "quota", doc, |v| {
+        println!(
+            "The project has {} units a day for reads and writes, and {} uploads a day; both \
+             reset at midnight Pacific time.",
+            v["daily_units"], v["daily_uploads"]
+        );
+        output::table(
+            v["commands"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        println!(
+            "Usage so far today: {}",
+            v["usage_url"].as_str().unwrap_or_default()
+        );
+    });
+    Ok(())
+}

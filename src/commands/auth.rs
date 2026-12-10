@@ -1,0 +1,425 @@
+//! `youtube auth login|status|logout|set-client|key`.
+
+use std::io::Read;
+use std::time::Duration;
+
+use pk_cli_auth::oauth::{AuthorizationCodeFlow, OAuthClient, TokenSet};
+use pk_cli_core::transport::{percent_encode, HttpRequest, Transport};
+use pk_cli_core::{block_on, output, CliError, Reason};
+use pk_cli_secrets::Secret;
+use serde_json::{json, Value};
+
+use super::{transport, Ctx, BIN};
+use crate::cli::{AuthCmd, LoginArgs, LogoutArgs, SetClientArgs, StatusArgs};
+use crate::config::Channel;
+use crate::google;
+use crate::session::{now, Session};
+use crate::vault;
+use crate::youtube;
+
+pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
+    match cmd {
+        AuthCmd::Login(a) => login(ctx, a),
+        AuthCmd::Status(a) => status(ctx, a),
+        AuthCmd::Logout(a) => logout(ctx, a),
+        AuthCmd::SetClient(a) => set_client(ctx, a),
+        AuthCmd::Key(a) => {
+            let Some(v) = &ctx.shared else {
+                return Err(CliError::Other("no Keychain vault in this context".into()));
+            };
+            let code = v.check_key(a)?.emit(ctx.json());
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
+    login_with(ctx, a, &transport()?)
+}
+
+/// The sign-in over `t`, so the tests run it against a local stand-in.
+pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), CliError> {
+    if a.timeout == 0 {
+        return Err(CliError::Usage(
+            "--timeout must be at least 1 minute".into(),
+        ));
+    }
+    if let Some(h) = &a.login_hint {
+        if !h.contains('@') || h.chars().any(char::is_whitespace) {
+            return Err(CliError::Usage(
+                "--login-hint takes an email address".into(),
+            ));
+        }
+    }
+    let cfg = ctx.config()?;
+    ctx.client_id(&cfg)?;
+    ctx.lock.before_signin()?;
+    let client = ctx.client(&cfg)?;
+    let mut flow = AuthorizationCodeFlow::new(BIN, cfg.authorize_url(), client.id.clone())
+        .scope(google::scope_string())
+        // A refresh token, and Google's page shown even to an account that
+        // granted before, so every scope is asked for again.
+        .param("access_type", "offline")
+        .param("prompt", "consent");
+    if let Some(h) = &a.login_hint {
+        flow = flow.param("login_hint", h.clone());
+    }
+    let pending = flow.start()?;
+    let opened = !a.no_browser && (ctx.open)(pending.url());
+    if opened {
+        ctx.note(format!(
+            "Sign in to Google in the browser as the account that owns the channel, and allow \
+             youtube. Waiting up to {} minutes.",
+            a.timeout
+        ));
+    }
+    // Printed either way, for a browser that did not open. The address
+    // carries no secret: PKCE keeps the code useless to anyone else.
+    eprintln!("Sign-in address:\n{}", pending.url());
+    let code = pending.wait_for_code_with(Duration::from_secs(a.timeout * 60), |reason| {
+        eprintln!("{reason}. Still waiting; press Ctrl-C to start again.")
+    })?;
+    let oauth = OAuthClient::new(t, BIN, env!("CARGO_PKG_VERSION"));
+    let answer = block_on(oauth.token(
+        &client.token_url,
+        &client.auth(),
+        &pending.token_request(&code),
+    ))?;
+    let tokens = TokenSet::from_response(answer, now(), None);
+    if tokens.refresh_token.is_none() {
+        return Err(CliError::Upstream(
+            "Google gave no refresh token, so the sign-in would last an hour".into(),
+        )
+        .with_remedy(format!(
+            "remove youtube's access at {} and run `{BIN} auth login` again",
+            google::PERMISSIONS_URL
+        )));
+    }
+    let granted: Vec<String> = google::granted(tokens.scope.as_deref().unwrap_or_default())
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let missing: Vec<&str> = google::SCOPES
+        .iter()
+        .map(|s| s.name)
+        .filter(|n| !granted.iter().any(|g| g == n))
+        .collect();
+    if !missing.is_empty() {
+        return Err(CliError::Auth(format!(
+            "Google's page did not grant {}; youtube needs every scope it asks for",
+            missing.join(" and ")
+        ))
+        .because(Reason::Forbidden)
+        .with_remedy(format!(
+            "run `{BIN} auth login` again and tick every box on Google's page"
+        )));
+    }
+    // The channel the grant acts as. The session's renewal reads the vault,
+    // but a token this fresh is not renewed.
+    let channel = {
+        let mut s = Session::new(
+            t,
+            ctx.vault.as_ref(),
+            &ctx.lock,
+            ctx.client(&cfg)?,
+            cfg.api_base().to_string(),
+            cfg.upload_base().to_string(),
+            tokens.clone(),
+        );
+        s.sleep = ctx.sleep;
+        youtube::my_channel(&s)?
+    };
+    ctx.lock
+        .store_signin(|| vault::save_tokens(ctx.vault.as_ref(), &tokens))?;
+    let before = cfg.channel.clone();
+    ctx.update_config(|c| {
+        c.channel = Some(Channel {
+            id: channel.id.clone(),
+            title: channel.title.clone(),
+            uploads: channel.uploads.clone(),
+            scopes: granted.clone(),
+        })
+    })?;
+    if let Some(old) = before.filter(|b| b.id != channel.id) {
+        ctx.note(format!(
+            "note: this install was signed in as channel {} before; it now acts as {}",
+            old.id, channel.id
+        ));
+    }
+    output::emit(
+        ctx.json(),
+        "auth-login",
+        json!({
+            "stored": true,
+            "verified": true,
+            "channel_id": channel.id,
+            "channel": channel.title,
+            "url": channel.url,
+            "scopes": granted,
+            "expires_at": tokens.expires_at_rfc3339(),
+        }),
+        |v| {
+            println!(
+                "Signed in as channel {} ({}).",
+                v["channel"].as_str().unwrap_or("-"),
+                v["channel_id"].as_str().unwrap_or("-")
+            )
+        },
+    );
+    Ok(())
+}
+
+fn status(ctx: &Ctx, a: &StatusArgs) -> Result<(), CliError> {
+    status_with(ctx, a, &transport()?)
+}
+
+pub fn status_with<T: Transport>(ctx: &Ctx, a: &StatusArgs, t: &T) -> Result<(), CliError> {
+    let cfg = ctx.config()?;
+    let mut v = json!({
+        "required": true,
+        "method": "browser-session",
+        "authenticated": cfg.channel.is_some(),
+        "account": cfg.channel.as_ref().map(|c| c.id.clone()),
+        "username": cfg.channel.as_ref().map(|c| c.title.clone()),
+        "scopes": cfg.channel.as_ref().map(|c| c.scopes.clone()).unwrap_or_default(),
+        "client_configured": cfg.client_id.is_some(),
+    });
+    let mut code = 0;
+    if a.check {
+        match check(ctx, t) {
+            Ok(expires) => {
+                v["session_valid"] = true.into();
+                v["credential_in_keychain"] = true.into();
+                v["verified"] = true.into();
+                if let Some(e) = expires {
+                    v["expires_at"] = e.into();
+                }
+            }
+            Err(e) => {
+                v["session_valid"] = false.into();
+                v["authenticated"] = false.into();
+                v["error"] = e.to_json()["error"].clone();
+                code = e.exit_code();
+            }
+        }
+    }
+    strip_nulls(&mut v);
+    output::emit(ctx.json(), "auth-status", v, |v| {
+        let who = v["username"].as_str().unwrap_or("-");
+        if v["authenticated"] == true {
+            println!(
+                "Signed in as channel {who} ({})",
+                v["account"].as_str().unwrap_or("-")
+            );
+        } else if let Some(m) = v["error"]["message"].as_str() {
+            println!("Not usable: {m}");
+        } else {
+            println!("Not signed in (`{BIN} auth login`)");
+        }
+        if v["client_configured"] != true {
+            println!("No OAuth client is configured (README, Owner steps).");
+        }
+    });
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// Renew if due and read the channel: proof the sign-in works.
+fn check<T: Transport>(ctx: &Ctx, t: &T) -> Result<Option<String>, CliError> {
+    let want = ctx.channel()?;
+    let s = ctx.session(t)?;
+    let got = youtube::my_channel(&s)?;
+    if got.id != want.id {
+        return Err(CliError::Auth(format!(
+            "the stored sign-in acts as channel {}, not {} as the config records",
+            got.id, want.id
+        ))
+        .with_remedy(format!("`{BIN} auth login`")));
+    }
+    Ok(s.tokens().expires_at_rfc3339())
+}
+
+fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
+    logout_with(ctx, a, &transport()?)
+}
+
+pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(), CliError> {
+    let cfg = ctx.config()?;
+    let stored = ctx.vault.names()?.iter().any(|n| n == vault::SIGNIN);
+    let mut revoked = false;
+    let mut revoke_error = None;
+    if stored && !a.keep_grant {
+        if let Some(tokens) = vault::load_tokens(ctx.vault.as_ref())? {
+            let token = tokens
+                .refresh_token
+                .clone()
+                .unwrap_or(tokens.access_token.clone());
+            match revoke(t, cfg.revoke_url(), &token) {
+                Ok(r) => revoked = r,
+                Err(e) => revoke_error = Some(e),
+            }
+        }
+    }
+    let removed = ctx.lock.forget(|| ctx.vault.delete(vault::SIGNIN))?;
+    let mut client_removed = false;
+    if a.forget {
+        client_removed = ctx.vault.delete(vault::CLIENT_SECRET)?;
+    }
+    ctx.update_config(|c| {
+        c.channel = None;
+        if a.forget {
+            c.client_id = None;
+        }
+    })?;
+    let mut v = json!({
+        "removed": removed,
+        "revoked": revoked,
+        "client_removed": client_removed,
+    });
+    if let Some(e) = &revoke_error {
+        v["revoke_error"] = json!(e.message());
+    }
+    output::emit(ctx.json(), "auth-logout", v, |v| {
+        println!(
+            "{}{}{}",
+            if v["removed"] == true {
+                "Signed out"
+            } else {
+                "No sign-in was stored"
+            },
+            if v["revoked"] == true {
+                ", and the grant is revoked at Google"
+            } else {
+                ""
+            },
+            if v["client_removed"] == true {
+                "; the OAuth client is removed"
+            } else {
+                ""
+            }
+        );
+    });
+    if let Some(e) = revoke_error {
+        eprintln!(
+            "warning: revoking at Google failed ({}); remove youtube's access at {}",
+            e.message(),
+            google::PERMISSIONS_URL
+        );
+    }
+    Ok(())
+}
+
+/// RFC 7009 revocation. `true` when Google revoked it, `false` when it was
+/// already gone (400 `invalid_token`).
+fn revoke<T: Transport>(t: &T, url: &str, token: &str) -> Result<bool, CliError> {
+    let req = HttpRequest::new("POST", url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .user_agent(BIN, env!("CARGO_PKG_VERSION"))
+        .body(format!("token={}", percent_encode(token)));
+    let resp = block_on(t.send(req))?;
+    match resp.status {
+        200..=299 => Ok(true),
+        400 => Ok(false),
+        s => Err(CliError::Upstream(format!(
+            "Google's revocation answered HTTP {s}"
+        ))),
+    }
+}
+
+fn set_client(ctx: &Ctx, a: &SetClientArgs) -> Result<(), CliError> {
+    let (id, secret) = if a.json_stdin {
+        let text = read_stdin()?;
+        client_from_json(text.expose(), &|m| ctx.note(m))?
+    } else {
+        if a.client_id.is_none() && !a.stdin {
+            return Err(CliError::Usage(
+                "give --client-id, --stdin (the secret), or --json-stdin".into(),
+            ));
+        }
+        let secret = if a.stdin {
+            let s = read_stdin()?;
+            let s = s.expose().trim().to_string();
+            if s.is_empty() {
+                return Err(CliError::Usage("no secret on standard input".into()));
+            }
+            Some(Secret::new(s))
+        } else {
+            None
+        };
+        (a.client_id.clone(), secret)
+    };
+    let mut cfg = ctx.config()?;
+    if let Some(id) = &id {
+        cfg.set("client_id", id)?;
+    }
+    if let Some(s) = &secret {
+        ctx.vault.write(vault::CLIENT_SECRET, s)?;
+    }
+    ctx.store.save(&cfg)?;
+    output::emit(
+        ctx.json(),
+        "auth-set-client",
+        json!({
+            "client_id": cfg.client_id,
+            "secret_stored": secret.is_some(),
+        }),
+        |v| {
+            println!(
+                "OAuth client {} set{}",
+                v["client_id"].as_str().unwrap_or("-"),
+                if v["secret_stored"] == true {
+                    "; its secret is in the Keychain vault"
+                } else {
+                    ""
+                }
+            )
+        },
+    );
+    Ok(())
+}
+
+/// The id and secret from the JSON Google Cloud offers for a client.
+pub fn client_from_json(
+    text: &str,
+    note: &dyn Fn(&str),
+) -> Result<(Option<String>, Option<Secret>), CliError> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|_| CliError::Usage("standard input is not the client's JSON file".into()))?;
+    let c = v.get("installed").or_else(|| v.get("web")).ok_or_else(|| {
+        CliError::Usage(
+            "the JSON has no `installed` client: download the Desktop app client's JSON".into(),
+        )
+    })?;
+    if v.get("installed").is_none() {
+        note("note: this is a Web application client; youtube expects a Desktop app client");
+    }
+    let id = c["client_id"].as_str().unwrap_or_default().to_string();
+    let secret = c["client_secret"].as_str().unwrap_or_default().to_string();
+    if id.is_empty() || secret.is_empty() {
+        return Err(CliError::Usage(
+            "the JSON lacks client_id or client_secret".into(),
+        ));
+    }
+    Ok((Some(id), Some(Secret::new(secret))))
+}
+
+fn read_stdin() -> Result<Secret, CliError> {
+    let mut s = String::new();
+    std::io::stdin()
+        .take(64 * 1024)
+        .read_to_string(&mut s)
+        .map_err(|e| CliError::Usage(format!("reading standard input: {e}")))?;
+    Ok(Secret::new(s))
+}
+
+/// Drop `null` members, which the output contract leaves out.
+pub fn strip_nulls(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        o.retain(|_, x| !x.is_null());
+    }
+}

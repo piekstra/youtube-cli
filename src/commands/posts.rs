@@ -1,0 +1,579 @@
+//! `youtube posts create|list|get|uploads|forget`.
+
+use std::path::Path;
+
+use pk_cli_core::list::Paged;
+use pk_cli_core::transport::Transport;
+use pk_cli_core::{confirm, output, CliError};
+use pk_cli_social::PostCreate;
+use serde_json::{json, Map, Value};
+
+use super::{check_id, size, to_json, transport, Ctx, BIN};
+use crate::cli::{CreateArgs, ListArgs, PostsCmd};
+use crate::config::Config;
+use crate::google;
+use crate::ledger::{self, Entry};
+use crate::session::Session;
+use crate::upload::{self, Draft, Privacy};
+use crate::youtube::{self, PLATFORM};
+
+pub fn run(ctx: &Ctx, cmd: &PostsCmd) -> Result<(), CliError> {
+    match cmd {
+        PostsCmd::Create(a) => create(ctx, a, &transport()?),
+        PostsCmd::List(a) => list(ctx, a, &transport()?),
+        PostsCmd::Get { id } => get(ctx, id, &transport()?),
+        PostsCmd::Uploads => uploads(ctx),
+        PostsCmd::Forget {
+            sha256,
+            dry_run,
+            force,
+        } => forget(ctx, sha256, *dry_run, *force),
+    }
+}
+
+/// Everything `posts create` was given, checked, with nothing read from
+/// the Keychain or the network.
+pub fn draft(a: &CreateArgs, cfg: &Config, now: jiff::Timestamp) -> Result<Draft, CliError> {
+    let content_type = upload::content_type(&a.video)?;
+    let size = upload::check_file(&a.video)?;
+    let caption = match (&a.caption, &a.caption_file) {
+        (Some(c), _) => c.clone(),
+        (None, Some(path)) => read_caption(path)?,
+        (None, None) => return Err(CliError::Usage("give --caption or --caption-file".into())),
+    };
+    let title = upload::title(a.title.as_deref(), &caption)?;
+    let description = upload::description(&caption)?;
+    let tags = upload::tags(&a.tags)?;
+    let (privacy, publish_at) = match (&a.privacy, &a.publish_at) {
+        (Some(p), None) => (Privacy::parse(p)?, None),
+        (None, Some(at)) => (
+            Privacy::Private,
+            Some(upload::publish_at(at, &cfg.zone()?, now)?),
+        ),
+        _ => {
+            return Err(CliError::Usage(
+                "say who sees it: --privacy public|unlisted|private, or --publish-at <TIME>".into(),
+            ))
+        }
+    };
+    if let Some(c) = &a.category {
+        if c.is_empty() || !c.chars().all(|ch| ch.is_ascii_digit()) {
+            return Err(CliError::Usage(format!(
+                "--category `{c}` is not a category id (`{BIN} categories` lists them)"
+            )));
+        }
+    }
+    if let Some(l) = &a.language {
+        check_language(l)?;
+    }
+    let made_for_kids = if a.made_for_kids {
+        true
+    } else if a.not_made_for_kids {
+        false
+    } else {
+        cfg.made_for_kids.unwrap_or(false)
+    };
+    Ok(Draft {
+        file: a.video.clone(),
+        size,
+        content_type,
+        title,
+        description,
+        tags,
+        privacy,
+        publish_at,
+        made_for_kids,
+        synthetic_media: a.synthetic_media,
+        paid_promotion: a.paid_promotion,
+        category: a.category.clone().or_else(|| cfg.category_id.clone()),
+        language: a.language.clone().or_else(|| cfg.default_language.clone()),
+        notify_subscribers: !a.no_notify,
+    })
+}
+
+fn read_caption(path: &Path) -> Result<String, CliError> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| CliError::Usage(format!("cannot read {}: {e}", path.display())))?;
+    if meta.len() > 64 * 1024 {
+        return Err(CliError::Usage(format!(
+            "{} is larger than a caption can be",
+            path.display()
+        )));
+    }
+    std::fs::read_to_string(path)
+        .map_err(|e| CliError::Usage(format!("cannot read {} as UTF-8 text: {e}", path.display())))
+}
+
+/// A BCP-47 language tag as YouTube takes it: letters, digits and `-`.
+pub fn check_language(l: &str) -> Result<(), CliError> {
+    let ok = (2..=35).contains(&l.len())
+        && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && l.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::Usage(format!(
+            "`{l}` is not a language tag (en, en-US, nl)"
+        )))
+    }
+}
+
+/// The `post-create/v1` document of a dry run.
+fn dry_run_doc(d: &Draft) -> Result<Value, CliError> {
+    let mut pc = PostCreate::new(PLATFORM, "dry_run");
+    pc.caption = Some(d.description.clone());
+    pc.video = Some(d.file.display().to_string());
+    pc.scheduled_at = d.publish_at.clone();
+    pc.extra = extras([
+        ("title", json!(d.title)),
+        ("privacy", json!(d.privacy.as_str())),
+        ("visibility", json!(d.privacy.as_str())),
+        ("size", json!(d.size)),
+        ("content_type", json!(d.content_type)),
+        ("notify_subscribers", json!(d.notify_subscribers)),
+        ("request", d.resource()),
+    ]);
+    to_json(&pc)
+}
+
+/// YouTube's own fields on a `post-create/v1`, beside the profile's.
+fn extras<const N: usize>(fields: [(&str, Value); N]) -> Map<String, Value> {
+    fields
+        .into_iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+}
+
+fn prompt(d: &Draft, channel: &str) -> String {
+    format!(
+        "Upload {} ({}) to YouTube channel {channel} as \"{}\", {}?",
+        d.file.display(),
+        size(d.size),
+        d.title,
+        d.visibility()
+    )
+}
+
+pub fn create<T: Transport>(ctx: &Ctx, a: &CreateArgs, t: &T) -> Result<(), CliError> {
+    let doc = create_doc(ctx, a, t)?;
+    output::emit(ctx.json(), "post-create", doc, |v| {
+        if v["dry_run"] == true {
+            println!(
+                "Dry run: would upload {} as \"{}\", {}. Nothing was sent.",
+                v["video"].as_str().unwrap_or("-"),
+                v["title"].as_str().unwrap_or("-"),
+                v["scheduled_at"]
+                    .as_str()
+                    .map(|t| format!("scheduled for {t}"))
+                    .unwrap_or_else(|| v["privacy"].as_str().unwrap_or("-").to_string())
+            );
+            return;
+        }
+        println!(
+            "Uploaded \"{}\": {} ({})",
+            v["title"].as_str().unwrap_or("-"),
+            v["url"].as_str().unwrap_or("-"),
+            match v["status"].as_str() {
+                Some("scheduled") => format!(
+                    "private until {}",
+                    v["scheduled_at"].as_str().unwrap_or("-")
+                ),
+                Some(s) => s.to_string(),
+                None => "-".into(),
+            }
+        );
+        println!("Video id: {}", v["id"].as_str().unwrap_or("-"));
+    });
+    Ok(())
+}
+
+/// The upload, and its `post-create/v1` document.
+pub fn create_doc<T: Transport>(ctx: &Ctx, a: &CreateArgs, t: &T) -> Result<Value, CliError> {
+    let cfg = ctx.config()?;
+    let d = draft(a, &cfg, jiff::Timestamp::now())?;
+    if a.dry_run {
+        return dry_run_doc(&d);
+    }
+    let channel = ctx.channel()?;
+    ctx.client_id(&cfg)?;
+    confirm::gate(&ctx.common, a.force, &prompt(&d, &channel.title))?;
+
+    let sha = ledger::sha256_file(&d.file)?;
+    let details = ledger::sha256_text(&d.resource().to_string());
+    let s = ctx.session(t)?;
+    let mut entry = match ledger::load(ctx.vault.as_ref(), &sha)? {
+        Some(e) if e.video_id.is_some() && !a.again => {
+            let id = e.video_id.clone().unwrap_or_default();
+            return Err(CliError::Usage(format!(
+                "{} was already posted as {} on {}",
+                d.file.display(),
+                google::watch_url(&id, false),
+                e.finished_at.as_deref().unwrap_or(&e.started_at)
+            ))
+            .with_remedy("give --again to post it a second time"));
+        }
+        Some(e) if e.session.is_some() && e.video_id.is_none() => {
+            if e.details.as_deref() != Some(details.as_str()) {
+                return Err(CliError::Usage(format!(
+                    "an upload of {} is open with other details (title \"{}\"); a resumed \
+                     upload keeps the details it was opened with",
+                    d.file.display(),
+                    e.title
+                ))
+                .with_remedy(format!(
+                    "run the same command as before to finish it, or `{BIN} posts forget {sha}` \
+                     to start over"
+                )));
+            }
+            ctx.note("Resuming the upload this file started before.");
+            e
+        }
+        _ => Entry {
+            sha256: sha.clone(),
+            size: d.size,
+            title: d.title.clone(),
+            details: Some(details.clone()),
+            session: None,
+            video_id: None,
+            started_at: stamp(),
+            finished_at: None,
+        },
+    };
+    let resumed = entry.session.is_some();
+    let video = send(ctx, &s, &d, &mut entry)?;
+    let id = youtube::text(&video["id"])
+        .ok_or_else(|| CliError::Upstream("YouTube finished the upload without an id".into()))?;
+    entry.video_id = Some(id.clone());
+    entry.session = None;
+    entry.finished_at = Some(stamp());
+    if let Err(e) = ledger::save(ctx.vault.as_ref(), &entry) {
+        eprintln!(
+            "warning: the video is up ({id}), but the upload ledger was not updated ({}); a \
+             rerun of this file would not know it was posted",
+            e.message()
+        );
+    }
+
+    // Report from a read-back; the insert's own answer if that read fails.
+    let (resource, verified) = match youtube::videos(&s, std::slice::from_ref(&id)) {
+        Ok(v) if !v.is_empty() => (v[0].clone(), true),
+        Ok(_) => (video.clone(), false),
+        Err(e) if e.is_auth() => return Err(e),
+        Err(e) => {
+            eprintln!("warning: reading the video back failed: {}", e.message());
+            (video.clone(), false)
+        }
+    };
+    let post = youtube::post(&resource)?;
+    let status = if d.publish_at.is_some() {
+        "scheduled"
+    } else if d.privacy == Privacy::Private {
+        "private"
+    } else if youtube::extra(&post, "upload_status") == Some("processed") {
+        "published"
+    } else {
+        "processing"
+    };
+    let mut pc = PostCreate::new(PLATFORM, status);
+    pc.url = Some(google::watch_url(
+        &id,
+        post.kind.as_deref() == Some("short"),
+    ));
+    pc.id = Some(id);
+    pc.caption = post.caption.clone();
+    pc.video = Some(d.file.display().to_string());
+    pc.scheduled_at = post.scheduled_at.clone().or_else(|| d.publish_at.clone());
+    pc.extra = extras([
+        ("title", json!(post.title)),
+        ("privacy", json!(youtube::extra(&post, "privacy"))),
+        ("visibility", json!(post.visibility)),
+        (
+            "upload_status",
+            json!(youtube::extra(&post, "upload_status")),
+        ),
+        ("resumed", json!(resumed)),
+        ("verified", json!(verified)),
+        ("sha256", json!(sha)),
+    ]);
+    to_json(&pc)
+}
+
+/// Open a session (or resume the entry's) and send the file. A session
+/// that has expired is replaced once.
+fn send<T: Transport>(
+    ctx: &Ctx,
+    s: &Session<'_, T>,
+    d: &Draft,
+    entry: &mut Entry,
+) -> Result<Value, CliError> {
+    let progress = |sent: u64, total: u64| {
+        if !ctx.common.quiet {
+            eprintln!(
+                "  {} of {} ({}%)",
+                size(sent),
+                size(total),
+                sent * 100 / total.max(1)
+            );
+        }
+    };
+    for attempt in 0..2 {
+        let session = match &entry.session {
+            Some(u) => {
+                upload::check_session(u, &s.upload_base)?;
+                u.clone()
+            }
+            None => {
+                let u = upload::open_session(s, &s.upload_base, d)?;
+                entry.session = Some(u.clone());
+                entry.details = Some(ledger::sha256_text(&d.resource().to_string()));
+                ledger::save(ctx.vault.as_ref(), entry)?;
+                u
+            }
+        };
+        match upload::send_file(s, &session, d, ctx.piece, &progress) {
+            Ok(v) => return Ok(v),
+            Err(e) if e.reason() == Some(upload::EXPIRED) && attempt == 0 => {
+                ctx.note("The upload session had expired; starting the upload again.");
+                entry.session = None;
+                entry.started_at = stamp();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(CliError::Upstream(
+        "YouTube's new upload session expired at once".into(),
+    ))
+}
+
+fn stamp() -> String {
+    let now = jiff::Timestamp::now();
+    now.round(jiff::Unit::Second).unwrap_or(now).to_string()
+}
+
+/// `--since`/`--until` as ISO days, checked.
+fn day(flag: &str, v: Option<&str>) -> Result<Option<String>, CliError> {
+    match v {
+        None => Ok(None),
+        Some(s) => {
+            pk_cli_core::dates::parse_iso(s).map_err(|_| {
+                CliError::Usage(format!("{flag} takes a day, YYYY-MM-DD, not `{s}`"))
+            })?;
+            Ok(Some(s.to_string()))
+        }
+    }
+}
+
+pub fn list<T: Transport>(ctx: &Ctx, a: &ListArgs, t: &T) -> Result<(), CliError> {
+    let doc = list_doc(ctx, a, t)?;
+    output::emit(ctx.json(), "post-list", doc, |v| {
+        let rows: Vec<Value> = v["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                json!({
+                    "id": p["id"],
+                    "when": match (p["published_at"].as_str(), p["scheduled_at"].as_str()) {
+                        (Some(t), _) => t.get(..10).unwrap_or(t).to_string(),
+                        (None, Some(t)) => format!("{} (scheduled)", t.get(..10).unwrap_or(t)),
+                        (None, None) => "-".to_string(),
+                    },
+                    "privacy": p["privacy"],
+                    "kind": p["kind"],
+                    "views": p["views"],
+                    "likes": p["likes"],
+                    "comments": p["comments"],
+                    "title": crate::comments::one_line(p["title"].as_str().unwrap_or_default(), 48),
+                })
+            })
+            .collect();
+        output::table(&rows);
+        for w in v["warnings"].as_array().into_iter().flatten() {
+            eprintln!("note: {}", w["message"].as_str().unwrap_or_default());
+        }
+    });
+    Ok(())
+}
+
+/// The channel's videos as `post-list/v1`.
+pub fn list_doc<T: Transport>(ctx: &Ctx, a: &ListArgs, t: &T) -> Result<Value, CliError> {
+    if a.limit == 0 {
+        return Err(CliError::Usage("--limit must be at least 1".into()));
+    }
+    let since = day("--since", a.since.as_deref())?;
+    let until = day("--until", a.until.as_deref())?;
+    if let (Some(f), Some(u)) = (&since, &until) {
+        if f > u {
+            return Err(CliError::Usage(format!("--since {f} is after --until {u}")));
+        }
+    }
+    let channel = ctx.channel()?;
+    let s = ctx.session(t)?;
+    let (ids, more) = youtube::upload_ids(
+        &s,
+        &channel.uploads,
+        since.as_deref(),
+        until.as_deref(),
+        a.limit,
+    )?;
+    let raw = youtube::videos(&s, &ids)?;
+    let posts = raw
+        .iter()
+        .map(youtube::post)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut page = Paged::new("post", posts);
+    if more {
+        page.warn(
+            "truncated",
+            format!(
+                "more videos than --limit {}; raise it to see older ones",
+                a.limit
+            ),
+        );
+    }
+    if raw.len() < ids.len() {
+        page.warn(
+            "missing",
+            format!(
+                "{} video(s) in the uploads playlist did not read back (deleted, or still \
+                 being created)",
+                ids.len() - raw.len()
+            ),
+        );
+    }
+    to_json(&page)
+}
+
+pub fn get<T: Transport>(ctx: &Ctx, id: &str, t: &T) -> Result<(), CliError> {
+    let doc = get_doc(ctx, id, t)?;
+    output::emit(ctx.json(), "post", doc, |v| {
+        let mut shown = v.clone();
+        if let Some(c) = shown["caption"].as_str() {
+            shown["caption"] = json!(crate::comments::one_line(c, 200));
+        }
+        // Counts YouTube does not report are null in JSON; left out here.
+        if let Some(o) = shown.as_object_mut() {
+            o.retain(|_, x| !x.is_null());
+        }
+        output::kv(&shown, 0)
+    });
+    Ok(())
+}
+
+/// One of the channel's videos as `post/v1`.
+pub fn get_doc<T: Transport>(ctx: &Ctx, id: &str, t: &T) -> Result<Value, CliError> {
+    check_id("video", id)?;
+    let channel = ctx.channel()?;
+    let s = ctx.session(t)?;
+    let raw = youtube::videos(&s, &[id.to_string()])?;
+    let v = raw.first().ok_or_else(|| {
+        CliError::NotFound(format!("YouTube has no video {id} this channel can see"))
+    })?;
+    if v["snippet"]["channelId"]
+        .as_str()
+        .is_some_and(|c| c != channel.id)
+    {
+        return Err(CliError::NotFound(format!(
+            "video {id} is not on channel {}",
+            channel.title
+        )));
+    }
+    to_json(&youtube::post(v)?)
+}
+
+fn uploads(ctx: &Ctx) -> Result<(), CliError> {
+    let (entries, bad) = ledger::all(ctx.vault.as_ref())?;
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            let mut v = json!({
+                "sha256": e.sha256,
+                "size": e.size,
+                "title": e.title,
+                "status": if e.video_id.is_some() { "posted" } else if e.session.is_some() { "open" } else { "not_started" },
+                "started_at": e.started_at,
+            });
+            if let Some(id) = &e.video_id {
+                v["video_id"] = json!(id);
+                v["url"] = json!(google::watch_url(id, false));
+            }
+            if let Some(f) = &e.finished_at {
+                v["finished_at"] = json!(f);
+            }
+            v
+        })
+        .collect();
+    let mut page = Paged::new("upload", items);
+    for sha in bad {
+        page.warn(
+            "unreadable",
+            format!("the entry {sha} does not read; `{BIN} posts forget {sha}` removes it"),
+        );
+    }
+    let doc = to_json(&page)?;
+    output::emit(ctx.json(), "upload-list", doc, |v| {
+        let rows: Vec<Value> = v["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| {
+                json!({
+                    "sha256": e["sha256"].as_str().map(|s| &s[..12.min(s.len())]),
+                    "status": e["status"],
+                    "video_id": e["video_id"],
+                    "started": e["started_at"],
+                    "title": crate::comments::one_line(e["title"].as_str().unwrap_or_default(), 40),
+                })
+            })
+            .collect();
+        output::table(&rows);
+    });
+    Ok(())
+}
+
+fn forget(ctx: &Ctx, sha: &str, dry_run: bool, force: bool) -> Result<(), CliError> {
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(CliError::Usage(format!(
+            "`{sha}` is not a SHA-256 (64 hex digits; `{BIN} posts uploads` lists them)"
+        )));
+    }
+    let sha = sha.to_ascii_lowercase();
+    if !dry_run {
+        confirm::gate(
+            &ctx.common,
+            force,
+            &format!(
+                "Forget the upload ledger's entry {}? A later `posts create` of that file \
+                 would upload it again.",
+                &sha[..12]
+            ),
+        )?;
+    }
+    let Some(entry) = ledger::load(ctx.vault.as_ref(), &sha)? else {
+        return Err(CliError::NotFound(format!(
+            "the upload ledger has no entry {sha}"
+        )));
+    };
+    let removed = !dry_run && ledger::remove(ctx.vault.as_ref(), &sha)?;
+    let mut doc = json!({
+        "sha256": sha,
+        "title": entry.title,
+        "removed": removed,
+        "dry_run": dry_run,
+    });
+    if let Some(id) = &entry.video_id {
+        doc["video_id"] = json!(id);
+    }
+    output::emit(ctx.json(), "upload-forget", doc, |v| {
+        println!(
+            "{}",
+            if v["dry_run"] == true {
+                "Dry run: the entry would be removed."
+            } else {
+                "Removed from the ledger; YouTube is unchanged."
+            }
+        )
+    });
+    Ok(())
+}

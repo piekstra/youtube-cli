@@ -1,0 +1,36 @@
+{
+  "kind": "youtube#videoCategoryListResponse",
+  "etag": "test-etag",
+  "items": [
+    {
+      "kind": "youtube#videoCategory",
+      "etag": "test-etag",
+      "id": "1",
+      "snippet": {
+        "title": "Film & Animation",
+        "assignable": true,
+        "channelId": "UCtestyoutube00000000001"
+      }
+    },
+    {
+      "kind": "youtube#videoCategory",
+      "etag": "test-etag",
+      "id": "18",
+      "snippet": {
+        "title": "Short Movies",
+        "assignable": false,
+        "channelId": "UCtestyoutube00000000001"
+      }
+    },
+    {
+      "kind": "youtube#videoCategory",
+      "etag": "test-etag",
+      "id": "22",
+      "snippet": {
+        "title": "People & Blogs",
+        "assignable": true,
+        "channelId": "UCtestyoutube00000000001"
+      }
+    }
+  ]
+}

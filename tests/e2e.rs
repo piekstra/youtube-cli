@@ -1,0 +1,714 @@
+//! The commands end to end against a stand-in for Google (tests/support):
+//! sign-in, an upload that loses its connection and resumes, a rerun that
+//! finishes an interrupted upload, the ledger that stops a second post,
+//! lists in the social/v1 shapes, and replies checked before and after.
+
+mod support;
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use pk_cli_core::CliError;
+use support::*;
+
+use pk_cli_core::output::tagged;
+use pk_cli_social::{read, Account, Comment, CommentReply, Post, PostCreate, Unanswered, PROFILE};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use youtube::cli::{
+    CommentsListArgs, CreateArgs, ListArgs, LoginArgs, LogoutArgs, ReplyArgs, StatusArgs,
+};
+use youtube::commands::{auth, channel, comments, posts};
+use youtube::ledger;
+use youtube::vault::{self as yvault, Vault};
+
+fn create_args(video: &std::path::Path) -> CreateArgs {
+    CreateArgs {
+        video: video.to_path_buf(),
+        caption: Some("Test upload\nA test caption.".into()),
+        caption_file: None,
+        title: None,
+        privacy: Some("public".into()),
+        publish_at: None,
+        tags: vec!["pixoo".into()],
+        category: None,
+        language: None,
+        made_for_kids: false,
+        not_made_for_kids: false,
+        synthetic_media: false,
+        paid_promotion: false,
+        no_notify: false,
+        again: false,
+        dry_run: false,
+        force: true,
+    }
+}
+
+fn reply_args(args: &[&str]) -> ReplyArgs {
+    ReplyArgs {
+        args: args.iter().map(|s| s.to_string()).collect(),
+        post: None,
+        dry_run: false,
+        force: true,
+        like: false,
+    }
+}
+
+fn uploaded(g: &FakeGoogle) -> Vec<Vec<u8>> {
+    g.state
+        .borrow()
+        .sessions
+        .values()
+        .filter(|u| u.video_id.is_some())
+        .map(|u| u.bytes.clone())
+        .collect()
+}
+
+#[test]
+fn sign_in_stores_the_grant_and_the_channel() {
+    let dir = temp_dir();
+    let (mut ctx, vault) = ctx(&dir);
+    // The browser: follow the sign-in address back to the loopback
+    // listener with a code and the state it was given.
+    ctx.open = Box::new(|url: &str| {
+        let q: std::collections::BTreeMap<String, String> = url
+            .split_once('?')
+            .unwrap()
+            .1
+            .split('&')
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap();
+                (k.to_string(), v.to_string())
+            })
+            .collect();
+        let redirect = q["redirect_uri"].replace("%3A", ":").replace("%2F", "/");
+        let state = q["state"].clone();
+        assert_eq!(q["access_type"], "offline");
+        assert!(q["scope"].contains("youtube.upload") && q["scope"].contains("youtube.force-ssl"));
+        std::thread::spawn(move || {
+            let rest = redirect.strip_prefix("http://").unwrap();
+            let (host, path) = rest.split_once('/').unwrap();
+            let mut s = TcpStream::connect(host).unwrap();
+            write!(
+                s,
+                "GET /{path}?code=test-code&state={state} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+        });
+        true
+    });
+    let g = FakeGoogle::new();
+    let args = LoginArgs {
+        login_hint: None,
+        no_browser: false,
+        timeout: 1,
+    };
+    auth::login_with(&ctx, &args, &g).unwrap();
+    assert_eq!(g.state.borrow().token_grants, ["authorization_code"]);
+    let tokens = yvault::load_tokens(vault.as_ref()).unwrap().unwrap();
+    assert!(tokens.refresh_token.is_some());
+    let cfg = ctx.config().unwrap();
+    let ch = cfg.channel.unwrap();
+    assert_eq!((ch.id.as_str(), ch.uploads.as_str()), (CHANNEL, UPLOADS));
+    assert_eq!(ch.scopes.len(), 2);
+
+    // Status reads the config only, unless asked to check.
+    auth::status_with(&ctx, &StatusArgs { check: false }, &g).unwrap();
+    let before = g.calls();
+    auth::status_with(&ctx, &StatusArgs { check: true }, &g).unwrap();
+    assert_eq!(g.calls(), before + 1);
+
+    // Logout revokes the refresh token and removes the sign-in.
+    auth::logout_with(
+        &ctx,
+        &LogoutArgs {
+            keep_grant: false,
+            forget: false,
+        },
+        &g,
+    )
+    .unwrap();
+    assert_eq!(g.state.borrow().revoked, ["1//test-refresh-token"]);
+    assert!(yvault::load_tokens(vault.as_ref()).unwrap().is_none());
+    assert!(ctx.config().unwrap().channel.is_none());
+    assert!(vault.read(yvault::CLIENT_SECRET).unwrap().is_some());
+}
+
+#[test]
+fn an_upload_that_loses_its_connection_resumes_and_posts_once() {
+    let dir = temp_dir();
+    let (ctx, vault) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    // Three pieces of 256 KiB and a short fourth; the second drops halfway.
+    let file = video_file(&dir, "clip.mp4", 3 * 256 * 1024 + 1000);
+    g.state.borrow_mut().drop_piece_at = Some(256 * 1024);
+    let doc = posts::create_doc(&ctx, &create_args(&file), &g).unwrap();
+    assert_eq!(doc["status"], "processing");
+    assert_eq!(doc["platform"], "youtube");
+    assert_eq!(doc["title"], "Test upload");
+    assert_eq!(doc["dry_run"], false);
+    assert_eq!(doc["verified"], true);
+    let id = doc["id"].as_str().unwrap().to_string();
+    assert!(doc["url"].as_str().unwrap().ends_with(&id));
+    assert_eq!(g.state.borrow().opened, 1);
+    assert_eq!(uploaded(&g), [std::fs::read(&file).unwrap()]);
+    // The dropped piece went again from where the session stood, half in.
+    let half = 256 * 1024 + 128 * 1024;
+    assert_eq!(
+        g.state.borrow().pieces,
+        [0, 256 * 1024, half, half + 256 * 1024]
+    );
+    // The session was asked where it stood after the drop.
+    let status_queries = g
+        .state
+        .borrow()
+        .requests
+        .iter()
+        .filter(|(m, p, _, _)| m == "PUT" && p.ends_with("/videos"))
+        .count();
+    assert!(status_queries >= 6, "{status_queries}");
+    // The metadata sent every declaration.
+    let meta = g
+        .state
+        .borrow()
+        .sessions
+        .values()
+        .next()
+        .unwrap()
+        .metadata
+        .clone();
+    assert_eq!(meta["status"]["selfDeclaredMadeForKids"], false);
+    assert_eq!(meta["status"]["containsSyntheticMedia"], false);
+    assert_eq!(
+        meta["paidProductPlacementDetails"]["hasPaidProductPlacement"],
+        false
+    );
+
+    // The ledger knows it was posted, and a rerun refuses.
+    let sha = ledger::sha256_file(&file).unwrap();
+    let entry = ledger::load(vault.as_ref(), &sha).unwrap().unwrap();
+    assert_eq!(entry.video_id.as_deref(), Some(id.as_str()));
+    assert!(entry.session.is_none());
+    let again = posts::create_doc(&ctx, &create_args(&file), &g).unwrap_err();
+    assert_eq!(again.exit_code(), 2);
+    assert!(again.message().contains("already posted"), "{again}");
+    assert_eq!(g.state.borrow().opened, 1);
+
+    // --again posts it a second time.
+    let mut twice = create_args(&file);
+    twice.again = true;
+    posts::create_doc(&ctx, &twice, &g).unwrap();
+    assert_eq!(g.state.borrow().opened, 2);
+}
+
+#[test]
+fn a_rerun_finishes_an_upload_a_dead_network_stopped() {
+    let dir = temp_dir();
+    let (ctx, vault) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    let file = video_file(&dir, "clip.mp4", 2 * 256 * 1024 + 7);
+    // The first piece lands, then the network goes.
+    let args = create_args(&file);
+    let d = posts::draft(&args, &ctx.config().unwrap(), jiff::Timestamp::now()).unwrap();
+    let s = ctx.session(&g).unwrap();
+    let session = youtube::upload::open_session(&s, &s.upload_base, &d).unwrap();
+    let piece = std::fs::read(&file).unwrap()[..256 * 1024].to_vec();
+    youtube::upload::send_piece(&s, &session, &piece, 0, d.size, d.content_type);
+    // What `posts create` would have saved before the network died.
+    let sha = ledger::sha256_file(&file).unwrap();
+    ledger::save(
+        vault.as_ref(),
+        &ledger::Entry {
+            sha256: sha.clone(),
+            size: d.size,
+            title: d.title.clone(),
+            details: Some(ledger::sha256_text(&d.resource().to_string())),
+            session: Some(session.clone()),
+            video_id: None,
+            started_at: "2026-12-09T20:00:00Z".into(),
+            finished_at: None,
+        },
+    )
+    .unwrap();
+    g.state.borrow_mut().unreachable = true;
+    let e = posts::create_doc(&ctx, &args, &g).unwrap_err();
+    assert_eq!(e.exit_code(), 5);
+    assert!(e.remedy().unwrap_or_default().contains("again"), "{e}");
+    assert!(ledger::load(vault.as_ref(), &sha)
+        .unwrap()
+        .unwrap()
+        .session
+        .is_some());
+
+    // Other details cannot resume it.
+    g.state.borrow_mut().unreachable = false;
+    let mut other = create_args(&file);
+    other.caption = Some("A different title".into());
+    let e = posts::create_doc(&ctx, &other, &g).unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+    assert!(e.message().contains("other details"), "{e}");
+
+    // The same command resumes from the first piece, in the same session.
+    let doc = posts::create_doc(&ctx, &args, &g).unwrap();
+    assert_eq!(doc["resumed"], true);
+    assert_eq!(g.state.borrow().opened, 1);
+    assert_eq!(uploaded(&g), [std::fs::read(&file).unwrap()]);
+    // Resumed: the first piece went once, before the network went.
+    assert_eq!(g.state.borrow().pieces, [0, 256 * 1024, 2 * 256 * 1024]);
+}
+
+#[test]
+fn an_expired_session_starts_the_upload_over_once() {
+    let dir = temp_dir();
+    let (ctx, vault) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    let file = video_file(&dir, "clip.mp4", 300 * 1024);
+    let args = create_args(&file);
+    let d = posts::draft(&args, &ctx.config().unwrap(), jiff::Timestamp::now()).unwrap();
+    let stale = format!("{BASE}/upload/youtube/v3/videos?uploadType=resumable&upload_id=teststale");
+    g.state.borrow_mut().expired.push(stale.clone());
+    let sha = ledger::sha256_file(&file).unwrap();
+    ledger::save(
+        vault.as_ref(),
+        &ledger::Entry {
+            sha256: sha,
+            size: d.size,
+            title: d.title.clone(),
+            details: Some(ledger::sha256_text(&d.resource().to_string())),
+            session: Some(stale),
+            video_id: None,
+            started_at: "2026-12-01T00:00:00Z".into(),
+            finished_at: None,
+        },
+    )
+    .unwrap();
+    let doc = posts::create_doc(&ctx, &args, &g).unwrap();
+    assert_eq!(g.state.borrow().opened, 1);
+    assert!(doc["id"].is_string());
+}
+
+#[test]
+fn a_dry_run_reads_no_keychain_and_sends_nothing() {
+    let dir = temp_dir();
+    let (ctx, vault) = ctx(&dir);
+    vault.delete(yvault::CLIENT_SECRET).unwrap();
+    let g = FakeGoogle::new();
+    let file = video_file(&dir, "clip.mp4", 1000);
+    let mut args = create_args(&file);
+    args.dry_run = true;
+    args.force = false;
+    args.privacy = None;
+    args.publish_at = Some("2099-12-20T18:00".into());
+    let doc = posts::create_doc(&ctx, &args, &g).unwrap();
+    assert_eq!(g.calls(), 0);
+    assert_eq!(doc["status"], "dry_run");
+    assert_eq!(doc["dry_run"], true);
+    // A local time in the configured zone (New York, -05:00 in December).
+    assert_eq!(doc["scheduled_at"], "2099-12-20T09:00:00Z");
+    assert_eq!(doc["request"]["status"]["privacyStatus"], "private");
+    assert_eq!(
+        doc["request"]["status"]["publishAt"],
+        "2099-12-20T09:00:00Z"
+    );
+}
+
+#[test]
+fn a_write_without_force_asks_and_a_script_cannot_answer() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    let file = video_file(&dir, "clip.mp4", 1000);
+    let mut args = create_args(&file);
+    args.force = false;
+    let e = posts::create_doc(&ctx, &args, &g).unwrap_err();
+    assert_eq!(e.exit_code(), 6);
+    assert_eq!(g.calls(), 0);
+    let mut r = reply_args(&["vid00000002", "Ugtestthread0003", "Thank you!"]);
+    r.force = false;
+    assert_eq!(
+        comments::reply_doc(&ctx, &r, &g).unwrap_err().exit_code(),
+        6
+    );
+    assert_eq!(g.calls(), 0);
+}
+
+#[test]
+fn posts_list_in_the_social_shape_with_every_count() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    let doc = posts::list_doc(
+        &ctx,
+        &ListArgs {
+            limit: 50,
+            since: None,
+            until: None,
+        },
+        &g,
+    )
+    .unwrap();
+    assert_eq!(doc["schema"], "post-list/v1");
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let short = &items[0];
+    assert_eq!(short["id"], "vid00000002");
+    assert_eq!(short["kind"], "short");
+    assert_eq!(short["url"], "https://www.youtube.com/shorts/vid00000002");
+    assert_eq!(short["published_at"], "2026-12-05T18:00:00Z");
+    assert_eq!(
+        (short["views"].as_u64(), short["likes"].as_u64()),
+        (Some(120), Some(9))
+    );
+    // Counts YouTube does not have are null, never left out.
+    assert!(short["shares"].is_null() && short.get("shares").is_some());
+    assert!(short["saves"].is_null() && short.get("saves").is_some());
+    assert_eq!(short["labels"], serde_json::json!(["pixoo", "test"]));
+    assert_eq!(short["visibility"], "public");
+    let scheduled = &items[1];
+    assert_eq!(scheduled["scheduled_at"], "2026-12-20T23:00:00Z");
+    assert!(scheduled.get("published_at").is_none());
+
+    let one = posts::list_doc(
+        &ctx,
+        &ListArgs {
+            limit: 1,
+            since: None,
+            until: None,
+        },
+        &g,
+    )
+    .unwrap();
+    assert_eq!(one["items"].as_array().unwrap().len(), 1);
+    assert_eq!(one["warnings"][0]["code"], "truncated");
+
+    let since = posts::list_doc(
+        &ctx,
+        &ListArgs {
+            limit: 50,
+            since: Some("2026-12-03".into()),
+            until: None,
+        },
+        &g,
+    )
+    .unwrap();
+    assert_eq!(since["items"].as_array().unwrap().len(), 1);
+
+    let got = posts::get_doc(&ctx, "vid00000002", &g).unwrap();
+    assert_eq!(got["comments"], 4);
+}
+
+#[test]
+fn an_ended_access_token_is_renewed_once_and_stored() {
+    let dir = temp_dir();
+    let (ctx, vault) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().refuse_next = true;
+    posts::get_doc(&ctx, "vid00000002", &g).unwrap();
+    assert_eq!(g.state.borrow().token_grants, ["refresh_token"]);
+    let stored = yvault::load_tokens(vault.as_ref()).unwrap().unwrap();
+    assert_eq!(stored.access_token, "ya29.test-access-token-2");
+    // The refresh token is kept when the answer carries none.
+    assert!(stored.refresh_token.is_some());
+
+    // A grant Google ended is exit 3 with the sign-in as the remedy.
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    {
+        let mut st = g.state.borrow_mut();
+        st.refuse_next = true;
+        st.refresh_revoked = true;
+    }
+    let e = posts::get_doc(&ctx, "vid00000002", &g).unwrap_err();
+    assert_eq!(e.exit_code(), 3);
+}
+
+#[test]
+fn a_spent_quota_is_exit_5_with_the_reset_time() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().quota_spent = true;
+    let e: CliError = posts::get_doc(&ctx, "vid00000002", &g).unwrap_err();
+    assert_eq!(e.exit_code(), 5);
+    assert_eq!(e.reason(), Some(youtube::session::QUOTA_EXCEEDED));
+    // Not retried: one request.
+    assert_eq!(g.count("GET", "/videos"), 1);
+}
+
+#[test]
+fn comments_list_every_reply_oldest_first_with_answered_marks() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    let doc = comments::list_doc(
+        &ctx,
+        &CommentsListArgs {
+            post_id: "vid00000002".into(),
+            held: false,
+            limit: None,
+        },
+        &g,
+    )
+    .unwrap();
+    assert_eq!(doc["schema"], "comment-list/v1");
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let t2 = items
+        .iter()
+        .find(|c| c["comment_id"] == "Ugtestthread0002")
+        .unwrap();
+    // YouTube sent 2 of 3 replies; the third was read with comments.list.
+    let replies: Vec<&str> = t2["replies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["comment_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            "Ugtestthread0002.testreply0001",
+            "Ugtestthread0002.testreply0002",
+            "Ugtestthread0002.testreply0003"
+        ]
+    );
+    assert_eq!(g.count("GET", "/comments"), 1);
+    assert_eq!(t2["answered"], true);
+    assert_eq!(
+        t2["our_reply"]["comment_id"],
+        "Ugtestthread0002.testreply0001"
+    );
+    assert_eq!(t2["replies"][2]["answered"], false);
+    assert_eq!(t2["replies"][0]["yours"], true);
+    assert!(t2["replies"][0].get("answered").is_none());
+    assert_eq!(t2["post_id"], "vid00000002");
+    assert_eq!(t2["author_id"], "UCtestviewer000000000002");
+    let t3 = items
+        .iter()
+        .find(|c| c["comment_id"] == "Ugtestthread0003")
+        .unwrap();
+    assert_eq!(t3["answered"], false);
+    assert!(t3.get("our_reply").is_none());
+}
+
+#[test]
+fn unanswered_names_what_waits_and_counts_held_comments() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    let doc = comments::unanswered_doc(&ctx, &g).unwrap();
+    let rows = doc["unanswered"].as_array().unwrap();
+    let ids: Vec<&str> = rows
+        .iter()
+        .map(|r| r["comment_id"].as_str().unwrap())
+        .collect();
+    // Newest first: a new top-level comment, and the viewer who spoke after
+    // our reply. The thread we answered last waits for nothing.
+    assert_eq!(ids, ["Ugtestthread0003", "Ugtestthread0002.testreply0003"]);
+    assert_eq!(rows[0]["post"], "Test short two");
+    assert_eq!(
+        rows[0]["post_url"],
+        "https://www.youtube.com/shorts/vid00000002"
+    );
+    assert_eq!(rows[1]["post_id"], "vid00000002");
+    assert_eq!(doc["posts_checked"], 1);
+    assert_eq!(doc["held_for_review"], 1);
+    assert_eq!(doc["truncated"], false);
+}
+
+#[test]
+fn a_reply_is_checked_sent_once_and_read_back() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+
+    // A dry run reads the thread and sends nothing.
+    let mut dry = reply_args(&["vid00000002", "Ugtestthread0003", "Thank you!"]);
+    dry.dry_run = true;
+    let doc = comments::reply_doc(&ctx, &dry, &g).unwrap();
+    assert_eq!(doc["dry_run"], true);
+    assert!(g.state.borrow().inserted.is_empty());
+
+    // The two-argument form with --post.
+    let mut two = reply_args(&["Ugtestthread0003", "Thank you!"]);
+    two.post = Some("vid00000002".into());
+    let doc = comments::reply_doc(&ctx, &two, &g).unwrap();
+    assert_eq!(doc["dry_run"], false);
+    assert_eq!(doc["post_id"], "vid00000002");
+    assert_eq!(doc["comment_id"], "Ugtestthread0003");
+    let reply_id = doc["reply_id"].as_str().unwrap();
+    assert!(reply_id.starts_with("Ugtestthread0003."));
+    assert!(doc["url"].as_str().unwrap().contains("&lc="));
+    assert_eq!(g.state.borrow().inserted.len(), 1);
+
+    // The same words again would be a second, identical reply.
+    let e = comments::reply_doc(
+        &ctx,
+        &reply_args(&["vid00000002", "Ugtestthread0003", "Thank you!"]),
+        &g,
+    )
+    .unwrap_err();
+    assert_eq!(e.reason(), Some(comments::DUPLICATE_REPLY));
+    assert_eq!(g.state.borrow().inserted.len(), 1);
+
+    // A reply to a reply goes under the thread's top-level comment.
+    let doc = comments::reply_doc(
+        &ctx,
+        &reply_args(&[
+            "vid00000002",
+            "Ugtestthread0002.testreply0003",
+            "At the shop.",
+        ]),
+        &g,
+    )
+    .unwrap();
+    assert_eq!(doc["parent_id"], "Ugtestthread0002");
+
+    // The wrong video is refused before anything is sent.
+    let e = comments::reply_doc(
+        &ctx,
+        &reply_args(&["vid00000001", "Ugtestthread0001", "Hello"]),
+        &g,
+    )
+    .unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+    let mut both = reply_args(&["vid00000002", "Ugtestthread0001", "Hello"]);
+    both.post = Some("vid00000001".into());
+    assert_eq!(
+        comments::reply_doc(&ctx, &both, &g)
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    assert_eq!(g.state.borrow().inserted.len(), 2);
+}
+
+#[test]
+fn every_api_request_carried_the_current_token() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    comments::unanswered_doc(&ctx, &g).unwrap();
+    let st = g.state.borrow();
+    assert!(st
+        .requests
+        .iter()
+        .filter(|(_, p, _, _)| p.starts_with("/youtube/"))
+        .all(|(_, _, _, authed)| *authed));
+}
+
+/// A document as creator-portal reads it: with `read` and its own tag.
+fn reads_as<T: DeserializeOwned>(doc: &Value, schema: &str) -> T {
+    read(doc, schema).unwrap_or_else(|e| panic!("{schema}: {e}\n{doc:#}"))
+}
+
+/// A list's items, each read as the profile's record.
+fn items_as<T: DeserializeOwned>(doc: &Value, schema: &str) -> Vec<T> {
+    assert_eq!(doc["schema"], schema);
+    doc["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| serde_json::from_value(i.clone()).unwrap_or_else(|e| panic!("{schema}: {e}")))
+        .collect()
+}
+
+#[test]
+fn every_document_reads_as_social_v1() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+
+    let accounts: Vec<Account> =
+        items_as(&channel::accounts_doc(&ctx, &g).unwrap(), "account-list/v1");
+    assert_eq!(
+        (
+            accounts[0].followers,
+            accounts[0].following,
+            accounts[0].posts
+        ),
+        (Some(56), None, Some(2))
+    );
+
+    let list = posts::list_doc(
+        &ctx,
+        &ListArgs {
+            limit: 50,
+            since: None,
+            until: None,
+        },
+        &g,
+    )
+    .unwrap();
+    let all: Vec<Post> = items_as(&list, "post-list/v1");
+    assert_eq!(all[0].counts.views, Some(120));
+    assert_eq!((all[0].counts.shares, all[0].counts.saves), (None, None));
+    let one: Post = reads_as(
+        &tagged("post", posts::get_doc(&ctx, "vid00000002", &g).unwrap()),
+        "post/v1",
+    );
+    assert_eq!(one.labels, ["pixoo", "test"]);
+
+    let threads: Vec<Comment> = items_as(
+        &comments::list_doc(
+            &ctx,
+            &CommentsListArgs {
+                post_id: "vid00000002".into(),
+                held: false,
+                limit: None,
+            },
+            &g,
+        )
+        .unwrap(),
+        "comment-list/v1",
+    );
+    assert!(threads.iter().all(|t| t.platform == "youtube"));
+
+    let waiting: Unanswered = reads_as(
+        &comments::unanswered_doc(&ctx, &g).unwrap(),
+        "comment-unanswered/v1",
+    );
+    assert_eq!(waiting.unanswered.len(), 2);
+
+    let mut dry = reply_args(&["vid00000002", "Ugtestthread0003", "Thank you!"]);
+    dry.dry_run = true;
+    let r: CommentReply = reads_as(
+        &comments::reply_doc(&ctx, &dry, &g).unwrap(),
+        "comment-reply/v1",
+    );
+    assert!(r.dry_run && r.reply_id.is_none());
+    let sent: CommentReply = reads_as(
+        &comments::reply_doc(
+            &ctx,
+            &reply_args(&["vid00000002", "Ugtestthread0003", "Thank you!"]),
+            &g,
+        )
+        .unwrap(),
+        "comment-reply/v1",
+    );
+    assert!(!sent.dry_run && sent.reply_id.is_some());
+
+    let file = video_file(&dir, "clip.mp4", 1000);
+    let mut a = create_args(&file);
+    a.dry_run = true;
+    let pc: PostCreate = reads_as(&posts::create_doc(&ctx, &a, &g).unwrap(), "post-create/v1");
+    assert_eq!((pc.status.as_str(), pc.dry_run), ("dry_run", true));
+    a.dry_run = false;
+    let pc: PostCreate = reads_as(&posts::create_doc(&ctx, &a, &g).unwrap(), "post-create/v1");
+    assert_eq!((pc.status.as_str(), pc.dry_run), ("processing", false));
+    assert!(pc.id.is_some() && pc.url.is_some());
+
+    // `--like` is the profile's; YouTube cannot like a comment.
+    let mut like = reply_args(&["vid00000002", "Ugtestthread0003", "Hi"]);
+    like.like = true;
+    assert_eq!(
+        comments::reply_doc(&ctx, &like, &g)
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    assert_eq!(PROFILE, "social/v1");
+}

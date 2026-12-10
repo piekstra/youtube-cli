@@ -1,0 +1,40 @@
+{
+  "kind": "youtube#video",
+  "etag": "test-etag",
+  "id": "vid00000003",
+  "snippet": {
+    "publishedAt": "2026-12-09T20:00:00Z",
+    "channelId": "UCtestchannel00000000001",
+    "title": "Test upload",
+    "description": "Test upload caption.",
+    "thumbnails": {
+      "default": {
+        "url": "https://i.ytimg.com/vi/vid00000003/default.jpg",
+        "width": 120,
+        "height": 90
+      }
+    },
+    "channelTitle": "Test Channel",
+    "tags": [
+      "pixoo"
+    ],
+    "categoryId": "22",
+    "liveBroadcastContent": "none",
+    "localized": {
+      "title": "Test upload",
+      "description": "Test upload caption."
+    }
+  },
+  "status": {
+    "uploadStatus": "uploaded",
+    "privacyStatus": "public",
+    "license": "youtube",
+    "embeddable": true,
+    "publicStatsViewable": true,
+    "selfDeclaredMadeForKids": false,
+    "containsSyntheticMedia": false
+  },
+  "paidProductPlacementDetails": {
+    "hasPaidProductPlacement": false
+  }
+}

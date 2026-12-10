@@ -1,0 +1,23 @@
+{
+  "kind": "youtube#comment",
+  "etag": "test-etag",
+  "id": "Ugtestthread0003.testreply0001",
+  "snippet": {
+    "channelId": "UCtestchannel00000000001",
+    "videoId": "vid00000002",
+    "textDisplay": "Thank you!",
+    "textOriginal": "Thank you!",
+    "authorDisplayName": "@testchannel",
+    "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+    "authorChannelUrl": "http://www.youtube.com/@testchannel",
+    "authorChannelId": {
+      "value": "UCtestchannel00000000001"
+    },
+    "canRate": true,
+    "viewerRating": "none",
+    "likeCount": 0,
+    "publishedAt": "2026-12-09T20:00:00Z",
+    "updatedAt": "2026-12-09T20:00:00Z",
+    "parentId": "Ugtestthread0003"
+  }
+}

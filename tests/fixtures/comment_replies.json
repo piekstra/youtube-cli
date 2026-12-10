@@ -1,0 +1,78 @@
+{
+  "kind": "youtube#commentListResponse",
+  "etag": "test-etag",
+  "pageInfo": {
+    "resultsPerPage": 100
+  },
+  "items": [
+    {
+      "kind": "youtube#comment",
+      "etag": "test-etag",
+      "id": "Ugtestthread0002.testreply0003",
+      "snippet": {
+        "channelId": "UCtestchannel00000000001",
+        "videoId": "vid00000002",
+        "textDisplay": "Where can I get one?",
+        "textOriginal": "Where can I get one?",
+        "authorDisplayName": "@viewertwo",
+        "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+        "authorChannelUrl": "http://www.youtube.com/@viewertwo",
+        "authorChannelId": {
+          "value": "UCtestviewer000000000002"
+        },
+        "canRate": true,
+        "viewerRating": "none",
+        "likeCount": 0,
+        "publishedAt": "2026-12-08T08:00:00Z",
+        "updatedAt": "2026-12-08T08:00:00Z",
+        "parentId": "Ugtestthread0002"
+      }
+    },
+    {
+      "kind": "youtube#comment",
+      "etag": "test-etag",
+      "id": "Ugtestthread0002.testreply0002",
+      "snippet": {
+        "channelId": "UCtestchannel00000000001",
+        "videoId": "vid00000002",
+        "textDisplay": "Same here.",
+        "textOriginal": "Same here.",
+        "authorDisplayName": "@viewerone",
+        "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+        "authorChannelUrl": "http://www.youtube.com/@viewerone",
+        "authorChannelId": {
+          "value": "UCtestviewer000000000001"
+        },
+        "canRate": true,
+        "viewerRating": "none",
+        "likeCount": 0,
+        "publishedAt": "2026-12-07T10:00:00Z",
+        "updatedAt": "2026-12-07T10:00:00Z",
+        "parentId": "Ugtestthread0002"
+      }
+    },
+    {
+      "kind": "youtube#comment",
+      "etag": "test-etag",
+      "id": "Ugtestthread0002.testreply0001",
+      "snippet": {
+        "channelId": "UCtestchannel00000000001",
+        "videoId": "vid00000002",
+        "textDisplay": "Glad you like it.",
+        "textOriginal": "Glad you like it.",
+        "authorDisplayName": "@testchannel",
+        "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+        "authorChannelUrl": "http://www.youtube.com/@testchannel",
+        "authorChannelId": {
+          "value": "UCtestchannel00000000001"
+        },
+        "canRate": true,
+        "viewerRating": "none",
+        "likeCount": 0,
+        "publishedAt": "2026-12-07T09:00:00Z",
+        "updatedAt": "2026-12-07T09:00:00Z",
+        "parentId": "Ugtestthread0002"
+      }
+    }
+  ]
+}

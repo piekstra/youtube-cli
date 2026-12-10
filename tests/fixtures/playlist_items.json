@@ -1,0 +1,72 @@
+{
+  "kind": "youtube#playlistItemListResponse",
+  "etag": "test-etag",
+  "items": [
+    {
+      "kind": "youtube#playlistItem",
+      "etag": "test-etag",
+      "id": "UUtest-item-0002",
+      "snippet": {
+        "publishedAt": "2026-12-05T18:00:00Z",
+        "channelId": "UCtestchannel00000000001",
+        "title": "Test short two",
+        "description": "",
+        "thumbnails": {
+          "default": {
+            "url": "https://i.ytimg.com/vi/vid00000002/default.jpg",
+            "width": 120,
+            "height": 90
+          }
+        },
+        "channelTitle": "Test Channel",
+        "playlistId": "UUtestchannel00000000001",
+        "position": 0,
+        "resourceId": {
+          "kind": "youtube#video",
+          "videoId": "vid00000002"
+        },
+        "videoOwnerChannelTitle": "Test Channel",
+        "videoOwnerChannelId": "UCtestchannel00000000001"
+      },
+      "contentDetails": {
+        "videoId": "vid00000002",
+        "videoPublishedAt": "2026-12-05T18:00:00Z"
+      }
+    },
+    {
+      "kind": "youtube#playlistItem",
+      "etag": "test-etag",
+      "id": "UUtest-item-0001",
+      "snippet": {
+        "publishedAt": "2026-12-01T18:00:00Z",
+        "channelId": "UCtestchannel00000000001",
+        "title": "Test short one",
+        "description": "",
+        "thumbnails": {
+          "default": {
+            "url": "https://i.ytimg.com/vi/vid00000001/default.jpg",
+            "width": 120,
+            "height": 90
+          }
+        },
+        "channelTitle": "Test Channel",
+        "playlistId": "UUtestchannel00000000001",
+        "position": 1,
+        "resourceId": {
+          "kind": "youtube#video",
+          "videoId": "vid00000001"
+        },
+        "videoOwnerChannelTitle": "Test Channel",
+        "videoOwnerChannelId": "UCtestchannel00000000001"
+      },
+      "contentDetails": {
+        "videoId": "vid00000001",
+        "videoPublishedAt": "2026-12-01T18:00:00Z"
+      }
+    }
+  ],
+  "pageInfo": {
+    "totalResults": 2,
+    "resultsPerPage": 50
+  }
+}

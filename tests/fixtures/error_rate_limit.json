@@ -1,0 +1,13 @@
+{
+  "error": {
+    "code": 403,
+    "message": "The request cannot be completed because you have exceeded a rate limit.",
+    "errors": [
+      {
+        "message": "The request cannot be completed because you have exceeded a rate limit.",
+        "domain": "youtube.quota",
+        "reason": "rateLimitExceeded"
+      }
+    ]
+  }
+}

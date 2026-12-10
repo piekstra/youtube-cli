@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+Cargo.lock.orig
+.DS_Store
+# A local patch onto an unreleased cli-common; never committed.
+/.cargo/
+
+# Never commit raw captures: a real answer names the channel, its viewers
+# and their comments, and an upload session URI is a credential. Only
+# scrubbed fixtures belong in git (tests/fixtures/README.md).
+/captures
+*.har
+*.raw.json
+
+# Session files of the host window, never part of the repository.
+.twapp-*.json

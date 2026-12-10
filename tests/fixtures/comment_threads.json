@@ -1,0 +1,189 @@
+{
+  "kind": "youtube#commentThreadListResponse",
+  "etag": "test-etag",
+  "pageInfo": {
+    "totalResults": 3,
+    "resultsPerPage": 100
+  },
+  "items": [
+    {
+      "kind": "youtube#commentThread",
+      "etag": "test-etag",
+      "id": "Ugtestthread0003",
+      "snippet": {
+        "channelId": "UCtestchannel00000000001",
+        "videoId": "vid00000002",
+        "topLevelComment": {
+          "kind": "youtube#comment",
+          "etag": "test-etag",
+          "id": "Ugtestthread0003",
+          "snippet": {
+            "channelId": "UCtestchannel00000000001",
+            "videoId": "vid00000002",
+            "textDisplay": "Love the colours.",
+            "textOriginal": "Love the colours.",
+            "authorDisplayName": "@viewerone",
+            "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+            "authorChannelUrl": "http://www.youtube.com/@viewerone",
+            "authorChannelId": {
+              "value": "UCtestviewer000000000001"
+            },
+            "canRate": true,
+            "viewerRating": "none",
+            "likeCount": 1,
+            "publishedAt": "2026-12-08T20:00:00Z",
+            "updatedAt": "2026-12-08T20:00:00Z"
+          }
+        },
+        "canReply": true,
+        "totalReplyCount": 0,
+        "isPublic": true
+      }
+    },
+    {
+      "kind": "youtube#commentThread",
+      "etag": "test-etag",
+      "id": "Ugtestthread0002",
+      "snippet": {
+        "channelId": "UCtestchannel00000000001",
+        "videoId": "vid00000002",
+        "topLevelComment": {
+          "kind": "youtube#comment",
+          "etag": "test-etag",
+          "id": "Ugtestthread0002",
+          "snippet": {
+            "channelId": "UCtestchannel00000000001",
+            "videoId": "vid00000002",
+            "textDisplay": "This is great.",
+            "textOriginal": "This is great.",
+            "authorDisplayName": "@viewertwo",
+            "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+            "authorChannelUrl": "http://www.youtube.com/@viewertwo",
+            "authorChannelId": {
+              "value": "UCtestviewer000000000002"
+            },
+            "canRate": true,
+            "viewerRating": "none",
+            "likeCount": 3,
+            "publishedAt": "2026-12-07T08:00:00Z",
+            "updatedAt": "2026-12-07T08:00:00Z"
+          }
+        },
+        "canReply": true,
+        "totalReplyCount": 3,
+        "isPublic": true
+      },
+      "replies": {
+        "comments": [
+          {
+            "kind": "youtube#comment",
+            "etag": "test-etag",
+            "id": "Ugtestthread0002.testreply0003",
+            "snippet": {
+              "channelId": "UCtestchannel00000000001",
+              "videoId": "vid00000002",
+              "textDisplay": "Where can I get one?",
+              "textOriginal": "Where can I get one?",
+              "authorDisplayName": "@viewertwo",
+              "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+              "authorChannelUrl": "http://www.youtube.com/@viewertwo",
+              "authorChannelId": {
+                "value": "UCtestviewer000000000002"
+              },
+              "canRate": true,
+              "viewerRating": "none",
+              "likeCount": 0,
+              "publishedAt": "2026-12-08T08:00:00Z",
+              "updatedAt": "2026-12-08T08:00:00Z",
+              "parentId": "Ugtestthread0002"
+            }
+          },
+          {
+            "kind": "youtube#comment",
+            "etag": "test-etag",
+            "id": "Ugtestthread0002.testreply0001",
+            "snippet": {
+              "channelId": "UCtestchannel00000000001",
+              "videoId": "vid00000002",
+              "textDisplay": "Glad you like it.",
+              "textOriginal": "Glad you like it.",
+              "authorDisplayName": "@testchannel",
+              "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+              "authorChannelUrl": "http://www.youtube.com/@testchannel",
+              "authorChannelId": {
+                "value": "UCtestchannel00000000001"
+              },
+              "canRate": true,
+              "viewerRating": "none",
+              "likeCount": 0,
+              "publishedAt": "2026-12-07T09:00:00Z",
+              "updatedAt": "2026-12-07T09:00:00Z",
+              "parentId": "Ugtestthread0002"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "youtube#commentThread",
+      "etag": "test-etag",
+      "id": "Ugtestthread0001",
+      "snippet": {
+        "channelId": "UCtestchannel00000000001",
+        "videoId": "vid00000002",
+        "topLevelComment": {
+          "kind": "youtube#comment",
+          "etag": "test-etag",
+          "id": "Ugtestthread0001",
+          "snippet": {
+            "channelId": "UCtestchannel00000000001",
+            "videoId": "vid00000002",
+            "textDisplay": "How did you make this?",
+            "textOriginal": "How did you make this?",
+            "authorDisplayName": "@viewerone",
+            "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+            "authorChannelUrl": "http://www.youtube.com/@viewerone",
+            "authorChannelId": {
+              "value": "UCtestviewer000000000001"
+            },
+            "canRate": true,
+            "viewerRating": "none",
+            "likeCount": 2,
+            "publishedAt": "2026-12-06T10:00:00Z",
+            "updatedAt": "2026-12-06T10:00:00Z"
+          }
+        },
+        "canReply": true,
+        "totalReplyCount": 1,
+        "isPublic": true
+      },
+      "replies": {
+        "comments": [
+          {
+            "kind": "youtube#comment",
+            "etag": "test-etag",
+            "id": "Ugtestthread0001.testreply0001",
+            "snippet": {
+              "channelId": "UCtestchannel00000000001",
+              "videoId": "vid00000002",
+              "textDisplay": "Thanks! It is a Pixoo 64.",
+              "textOriginal": "Thanks! It is a Pixoo 64.",
+              "authorDisplayName": "@testchannel",
+              "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+              "authorChannelUrl": "http://www.youtube.com/@testchannel",
+              "authorChannelId": {
+                "value": "UCtestchannel00000000001"
+              },
+              "canRate": true,
+              "viewerRating": "none",
+              "likeCount": 0,
+              "publishedAt": "2026-12-06T12:00:00Z",
+              "updatedAt": "2026-12-06T12:00:00Z",
+              "parentId": "Ugtestthread0001"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

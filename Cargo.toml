@@ -1,0 +1,46 @@
+[package]
+name = "youtube-cli"
+description = "Post videos to your own YouTube channel, list them with their counts, and answer comments, through the YouTube Data API v3. Unofficial; not affiliated with or endorsed by YouTube or Google."
+version = "0.1.0"
+edition = "2021"
+# pk-cli-auth's refresh lock (File::lock) needs 1.89.
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+repository = "https://github.com/piekstra/youtube-cli"
+authors = ["piekstra"]
+keywords = ["youtube", "shorts", "youtube-data-api", "cli"]
+categories = ["command-line-utilities"]
+publish = false
+
+[lib]
+name = "youtube"
+path = "src/lib.rs"
+
+[[bin]]
+name = "youtube"
+path = "src/main.rs"
+
+[dependencies]
+pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0", features = ["reqwest"] }
+pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0" }
+pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0" }
+pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0" }
+pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0" }
+pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0" }
+pk-cli-social = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0" }
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "z"

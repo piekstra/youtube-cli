@@ -1,0 +1,467 @@
+//! A stand-in for Google's OAuth and YouTube Data API endpoints, served from
+//! the fixtures, and a context that uses it with an in-memory vault. No
+//! socket, no Keychain.
+
+#![allow(dead_code)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use pk_cli_auth::oauth::{TokenResponse, TokenSet};
+use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_config::ConfigStore;
+use pk_cli_core::transport::{HttpRequest, HttpResponse, Transport};
+use pk_cli_core::{CliError, CommonArgs};
+use pk_cli_secrets::Secret;
+use serde_json::{json, Value};
+
+use youtube::commands::Ctx;
+use youtube::config::{Channel, Config};
+use youtube::vault::{self, MemoryVault, Vault};
+
+pub const BASE: &str = "http://127.0.0.1:9";
+pub const CHANNEL: &str = "UCtestchannel00000000001";
+pub const UPLOADS: &str = "UUtestchannel00000000001";
+pub const CLIENT_ID: &str = "000-test.apps.googleusercontent.com";
+
+pub fn fixture(name: &str) -> Value {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+/// One resumable upload session.
+#[derive(Debug, Default, Clone)]
+pub struct Upload {
+    pub metadata: Value,
+    pub total: u64,
+    pub bytes: Vec<u8>,
+    pub video_id: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct State {
+    /// Every request: method, path, decoded query, and whether it carried
+    /// the current access token.
+    pub requests: Vec<(String, String, BTreeMap<String, String>, bool)>,
+    pub sessions: BTreeMap<String, Upload>,
+    /// The offset of every piece sent, in order.
+    pub pieces: Vec<u64>,
+    pub opened: usize,
+    pub videos: Vec<Value>,
+    pub comments: Vec<Value>,
+    pub threads: Vec<Value>,
+    pub inserted: Vec<Value>,
+    pub token: String,
+    pub token_grants: Vec<String>,
+    pub revoked: Vec<String>,
+    /// The next piece starting at this offset keeps half its bytes and the
+    /// connection drops.
+    pub drop_piece_at: Option<u64>,
+    /// Every upload PUT fails to connect while set.
+    pub unreachable: bool,
+    /// Sessions YouTube has forgotten (404).
+    pub expired: Vec<String>,
+    /// The next API call answers 401, as for an access token Google ended.
+    pub refuse_next: bool,
+    /// A refresh answers invalid_grant.
+    pub refresh_revoked: bool,
+    pub quota_spent: bool,
+}
+
+pub struct FakeGoogle {
+    pub state: RefCell<State>,
+}
+
+impl FakeGoogle {
+    pub fn new() -> Self {
+        let mut comments = Vec::new();
+        let mut threads = Vec::new();
+        for t in fixture("comment_threads.json")["items"].as_array().unwrap() {
+            threads.push(t.clone());
+            comments.push(t["snippet"]["topLevelComment"].clone());
+        }
+        for c in fixture("comment_replies.json")["items"].as_array().unwrap() {
+            comments.push(c.clone());
+        }
+        for t in fixture("comment_threads.json")["items"].as_array().unwrap() {
+            for r in t["replies"]["comments"].as_array().into_iter().flatten() {
+                if !comments.iter().any(|c| c["id"] == r["id"]) {
+                    comments.push(r.clone());
+                }
+            }
+        }
+        FakeGoogle {
+            state: RefCell::new(State {
+                videos: fixture("videos_list.json")["items"]
+                    .as_array()
+                    .unwrap()
+                    .clone(),
+                comments,
+                threads,
+                token: "ya29.test-access-token".into(),
+                ..State::default()
+            }),
+        }
+    }
+
+    pub fn count(&self, method: &str, path: &str) -> usize {
+        self.state
+            .borrow()
+            .requests
+            .iter()
+            .filter(|(m, p, _, _)| m == method && p.ends_with(path))
+            .count()
+    }
+
+    pub fn calls(&self) -> usize {
+        self.state.borrow().requests.len()
+    }
+
+    fn answer(&self, req: &HttpRequest) -> Result<HttpResponse, CliError> {
+        let (path, query) = split(&req.url);
+        let bearer = req
+            .header_value("authorization")
+            .map(|h| h.trim_start_matches("Bearer ").to_string());
+        let mut st = self.state.borrow_mut();
+        let authed = bearer.as_deref() == Some(st.token.as_str());
+        st.requests
+            .push((req.method.clone(), path.clone(), query.clone(), authed));
+
+        if path == "/token" {
+            let form = decode_form(req.body.as_deref().unwrap_or_default());
+            let grant = form.get("grant_type").cloned().unwrap_or_default();
+            st.token_grants.push(grant.clone());
+            if grant == "refresh_token" && st.refresh_revoked {
+                return Ok(json_resp(400, fixture("error_invalid_grant.json")));
+            }
+            let body = if grant == "authorization_code" {
+                fixture("token.json")
+            } else {
+                fixture("token_refresh.json")
+            };
+            st.token = body["access_token"].as_str().unwrap().into();
+            return Ok(json_resp(200, body));
+        }
+        if path == "/revoke" {
+            let form = decode_form(req.body.as_deref().unwrap_or_default());
+            st.revoked
+                .push(form.get("token").cloned().unwrap_or_default());
+            return Ok(HttpResponse::new(200, "{}"));
+        }
+
+        if !authed || st.refuse_next {
+            st.refuse_next = false;
+            return Ok(json_resp(401, fixture("error_unauthorized.json")));
+        }
+        if st.quota_spent && path.starts_with("/youtube/v3/") {
+            return Ok(json_resp(403, fixture("error_quota.json")));
+        }
+
+        // The upload protocol.
+        if path == "/upload/youtube/v3/videos" && req.method == "POST" {
+            assert_eq!(
+                query.get("uploadType").map(String::as_str),
+                Some("resumable")
+            );
+            let total: u64 = req
+                .header_value("x-upload-content-length")
+                .unwrap()
+                .parse()
+                .unwrap();
+            st.opened += 1;
+            let url = format!(
+                "{BASE}/upload/youtube/v3/videos?uploadType=resumable&upload_id=testupload{}",
+                st.opened
+            );
+            let metadata: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+            st.sessions.insert(
+                url.clone(),
+                Upload {
+                    metadata,
+                    total,
+                    ..Upload::default()
+                },
+            );
+            return Ok(HttpResponse::new(200, "").header("Location", url));
+        }
+        if path == "/upload/youtube/v3/videos" && req.method == "PUT" {
+            if st.unreachable {
+                return Err(CliError::Upstream(
+                    "could not reach http://127.0.0.1:9".into(),
+                ));
+            }
+            let url = req.url.clone();
+            if st.expired.contains(&url) || !st.sessions.contains_key(&url) {
+                return Ok(HttpResponse::new(404, "Not Found"));
+            }
+            let range = req.header_value("content-range").unwrap().to_string();
+            let drop_at = st.drop_piece_at;
+            let mut up = st.sessions.get(&url).unwrap().clone();
+            if let Some(v) = &up.video_id {
+                let video = st.videos.iter().find(|x| &x["id"] == v).unwrap().clone();
+                return Ok(json_resp(200, video));
+            }
+            if let Some(rest) = range.strip_prefix("bytes */") {
+                assert_eq!(rest.parse::<u64>().unwrap(), up.total);
+            } else {
+                let (span, _) = range
+                    .strip_prefix("bytes ")
+                    .unwrap()
+                    .split_once('/')
+                    .unwrap();
+                let (from, to) = span.split_once('-').unwrap();
+                let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
+                st.pieces.push(from);
+                let piece = req.bytes.as_ref().expect("a piece is a byte body");
+                assert_eq!(piece.len() as u64, to - from + 1);
+                if from == up.bytes.len() as u64 {
+                    if drop_at == Some(from) {
+                        st.drop_piece_at = None;
+                        up.bytes.extend_from_slice(&piece[..piece.len() / 2]);
+                        st.sessions.insert(url, up);
+                        return Err(CliError::Upstream(
+                            "the connection to http://127.0.0.1:9 was reset".into(),
+                        ));
+                    }
+                    up.bytes.extend_from_slice(piece);
+                }
+            }
+            if up.bytes.len() as u64 == up.total {
+                let mut video = fixture("video_insert.json");
+                let id = format!("vid0000000{}", 2 + st.opened);
+                video["id"] = json!(id);
+                video["snippet"]["title"] = up.metadata["snippet"]["title"].clone();
+                video["snippet"]["description"] = up.metadata["snippet"]["description"].clone();
+                video["status"]["privacyStatus"] = up.metadata["status"]["privacyStatus"].clone();
+                if let Some(at) = up.metadata["status"].get("publishAt") {
+                    video["status"]["publishAt"] = at.clone();
+                }
+                up.video_id = Some(id);
+                st.videos.insert(0, video.clone());
+                st.sessions.insert(url, up);
+                return Ok(json_resp(201, video));
+            }
+            let held = up.bytes.len();
+            st.sessions.insert(url, up);
+            let resp = HttpResponse::new(308, "");
+            return Ok(if held > 0 {
+                resp.header("Range", format!("bytes=0-{}", held - 1))
+            } else {
+                resp
+            });
+        }
+
+        let route = path.trim_start_matches("/youtube/v3/");
+        match (req.method.as_str(), route) {
+            ("GET", "channels") => {
+                assert_eq!(query.get("mine").map(String::as_str), Some("true"));
+                Ok(json_resp(200, fixture("channels_mine.json")))
+            }
+            ("GET", "playlistItems") => {
+                assert_eq!(query.get("playlistId").map(String::as_str), Some(UPLOADS));
+                Ok(json_resp(200, fixture("playlist_items.json")))
+            }
+            ("GET", "videos") => {
+                let ids: Vec<&str> = query
+                    .get("id")
+                    .map(|i| i.split(',').collect())
+                    .unwrap_or_default();
+                let items: Vec<Value> = st
+                    .videos
+                    .iter()
+                    .filter(|v| ids.contains(&v["id"].as_str().unwrap()))
+                    .cloned()
+                    .collect();
+                Ok(json_resp(
+                    200,
+                    json!({"kind": "youtube#videoListResponse", "items": items}),
+                ))
+            }
+            ("GET", "commentThreads") => {
+                if query.get("moderationStatus").map(String::as_str) == Some("heldForReview") {
+                    return Ok(json_resp(200, fixture("comment_threads_held.json")));
+                }
+                let items: Vec<Value> = match query.get("id") {
+                    Some(id) => st
+                        .threads
+                        .iter()
+                        .filter(|t| t["id"] == *id.as_str())
+                        .cloned()
+                        .collect(),
+                    None => st.threads.clone(),
+                };
+                Ok(json_resp(
+                    200,
+                    json!({"kind": "youtube#commentThreadListResponse", "items": items}),
+                ))
+            }
+            ("GET", "comments") => {
+                let items: Vec<Value> = if let Some(parent) = query.get("parentId") {
+                    st.comments
+                        .iter()
+                        .filter(|c| c["snippet"]["parentId"] == *parent.as_str())
+                        .cloned()
+                        .collect()
+                } else {
+                    let id = query.get("id").unwrap();
+                    st.comments
+                        .iter()
+                        .filter(|c| c["id"] == *id.as_str())
+                        .cloned()
+                        .collect()
+                };
+                Ok(json_resp(
+                    200,
+                    json!({"kind": "youtube#commentListResponse", "items": items}),
+                ))
+            }
+            ("POST", "comments") => {
+                let body: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+                let parent = body["snippet"]["parentId"].as_str().unwrap().to_string();
+                let text = body["snippet"]["textOriginal"].clone();
+                let n = st.inserted.len() + 1;
+                let mut c = fixture("comment_insert.json");
+                c["id"] = json!(format!("{parent}.testinserted{n}"));
+                c["snippet"]["parentId"] = json!(parent);
+                c["snippet"]["textDisplay"] = text.clone();
+                c["snippet"]["textOriginal"] = text;
+                st.inserted.push(c.clone());
+                st.comments.push(c.clone());
+                // The thread's count and included replies are left as they
+                // were: YouTube's lag a reply just sent.
+                Ok(json_resp(200, c))
+            }
+            ("GET", "videoCategories") => Ok(json_resp(200, fixture("video_categories.json"))),
+            _ => Ok(HttpResponse::new(404, "{}")),
+        }
+    }
+}
+
+impl Transport for FakeGoogle {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, CliError> {
+        request.check_body()?;
+        self.answer(&request)
+    }
+}
+
+fn json_resp(status: u16, v: Value) -> HttpResponse {
+    HttpResponse::new(status, v.to_string()).header("Content-Type", "application/json")
+}
+
+fn split(url: &str) -> (String, BTreeMap<String, String>) {
+    let rest = url
+        .strip_prefix(BASE)
+        .unwrap_or_else(|| panic!("a request left the stand-in: {url}"));
+    let (path, q) = rest.split_once('?').unwrap_or((rest, ""));
+    (path.to_string(), decode_form(q))
+}
+
+fn decode_form(q: &str) -> BTreeMap<String, String> {
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (decode(k), decode(v))
+        })
+        .collect()
+}
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+static DIRS: AtomicUsize = AtomicUsize::new(0);
+
+/// A directory of the test's own.
+pub fn temp_dir() -> PathBuf {
+    let n = DIRS.fetch_add(1, Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!("youtube-e2e-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A context over the stand-in: its own config file and lock, an
+/// in-memory vault, waits that return at once, and 256 KiB pieces.
+pub fn ctx(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
+    let vault = Arc::new(MemoryVault::default());
+    let store = ConfigStore::new("youtube").with_override(Some(dir.join("config.json")));
+    let cfg = Config {
+        client_id: Some(CLIENT_ID.into()),
+        api_base: Some(format!("{BASE}/youtube/v3")),
+        upload_base: Some(format!("{BASE}/upload/youtube/v3")),
+        token_url: Some(format!("{BASE}/token")),
+        authorize_url: Some(format!("{BASE}/auth")),
+        revoke_url: Some(format!("{BASE}/revoke")),
+        time_zone: Some("Asia/Tokyo".into()),
+        ..Config::default()
+    };
+    store.save(&cfg).unwrap();
+    vault
+        .write(vault::CLIENT_SECRET, &Secret::new("test-client-secret"))
+        .unwrap();
+    let ctx = Ctx {
+        common: CommonArgs {
+            json: true,
+            quiet: true,
+            ..CommonArgs::default()
+        },
+        store,
+        vault: vault.clone(),
+        shared: None,
+        lock: RefreshLock::at(dir.join("refresh.lock")),
+        open: Box::new(|_: &str| false),
+        sleep: |_| {},
+        piece: 256 * 1024,
+    };
+    (ctx, vault)
+}
+
+/// The context of a channel already signed in.
+pub fn signed_in(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
+    let (ctx, vault) = ctx(dir);
+    let answer = TokenResponse::parse(&fixture("token.json").to_string()).unwrap();
+    let tokens = TokenSet::from_response(answer, youtube::session::now(), None);
+    vault::save_tokens(vault.as_ref(), &tokens).unwrap();
+    ctx.update_config(|c| {
+        c.channel = Some(Channel {
+            id: CHANNEL.into(),
+            title: "Test Channel".into(),
+            uploads: UPLOADS.into(),
+            scopes: vec!["youtube.upload".into(), "youtube.force-ssl".into()],
+        })
+    })
+    .unwrap();
+    (ctx, vault)
+}
+
+/// A video file of `len` bytes that differ by position, so a misplaced
+/// piece shows.
+pub fn video_file(dir: &Path, name: &str, len: usize) -> PathBuf {
+    let p = dir.join(name);
+    let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&p, bytes).unwrap();
+    p
+}

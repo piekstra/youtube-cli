@@ -1,0 +1,441 @@
+//! The binary from outside: every help page, exit codes, the JSON error
+//! document, `info`, completions, and the checks that stop a command before
+//! the Keychain or the network. Every run gets its own config directory and
+//! a Keychain service that holds nothing, so no run reads a real sign-in.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use assert_cmd::Command;
+use serde_json::Value;
+
+const HERMETIC: &str = "piekstra.youtube.hermetic-tests";
+static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+fn home() -> PathBuf {
+    let n = RUNS.fetch_add(1, Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!("youtube-surface-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("config")).unwrap();
+    d
+}
+
+fn yt_in(home: &PathBuf) -> Command {
+    let mut c = Command::cargo_bin("youtube").unwrap();
+    c.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("YOUTUBE_KEYCHAIN_SERVICE", HERMETIC);
+    c
+}
+
+fn yt() -> Command {
+    yt_in(&home())
+}
+
+fn json_of(out: &[u8]) -> Value {
+    serde_json::from_slice(out).unwrap_or_else(|e| {
+        panic!(
+            "not one JSON document ({e}): {}",
+            String::from_utf8_lossy(out)
+        )
+    })
+}
+
+fn run(args: &[&str]) -> (i32, Value, String) {
+    let out = yt().args(args).output().unwrap();
+    let code = out.status.code().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let v = if out.stdout.is_empty() {
+        Value::Null
+    } else {
+        json_of(&out.stdout)
+    };
+    (code, v, stderr)
+}
+
+#[test]
+fn every_help_page_renders() {
+    for path in [
+        vec![],
+        vec!["auth"],
+        vec!["auth", "login"],
+        vec!["auth", "status"],
+        vec!["auth", "logout"],
+        vec!["auth", "set-client"],
+        vec!["auth", "key"],
+        vec!["channel"],
+        vec!["accounts"],
+        vec!["accounts", "list"],
+        vec!["posts"],
+        vec!["posts", "create"],
+        vec!["posts", "list"],
+        vec!["posts", "get"],
+        vec!["posts", "uploads"],
+        vec!["posts", "forget"],
+        vec!["comments"],
+        vec!["comments", "list"],
+        vec!["comments", "unanswered"],
+        vec!["comments", "reply"],
+        vec!["categories"],
+        vec!["quota"],
+        vec!["api"],
+        vec!["config"],
+        vec!["config", "set"],
+        vec!["self-update"],
+        vec!["completions"],
+        vec!["info"],
+    ] {
+        let mut args = path.clone();
+        args.push("--help");
+        yt().args(&args).assert().success();
+    }
+}
+
+#[test]
+fn info_declares_the_spec_the_profile_and_the_build() {
+    let (code, v, _) = run(&["info"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["schema"], "cli-info/v1");
+    assert_eq!(v["name"], "youtube");
+    assert_eq!(v["auth"]["method"], "browser-session");
+    assert_eq!(v["profiles"], serde_json::json!(["social/v1"]));
+    assert!(v["build"].is_object());
+    yt().arg("--version").assert().success();
+    yt().env("NO_COLOR", "1").arg("info").assert().success();
+    for shell in ["bash", "zsh", "fish"] {
+        yt().args(["completions", shell]).assert().success();
+    }
+}
+
+#[test]
+fn quota_needs_nothing_and_names_the_daily_limits() {
+    let (code, v, _) = run(&["quota", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["schema"], "quota/v1");
+    assert_eq!(v["daily_units"], 10000);
+    assert_eq!(v["daily_uploads"], 100);
+}
+
+#[test]
+fn signed_out_reads_are_exit_3_with_the_sign_in_as_remedy() {
+    for args in [
+        vec!["posts", "list", "--json"],
+        vec!["posts", "get", "vid00000001", "--json"],
+        vec!["comments", "unanswered", "--json"],
+        vec!["comments", "list", "vid00000001", "--json"],
+        vec!["channel", "--json"],
+        vec!["accounts", "list", "--json"],
+        vec!["categories", "--json"],
+    ] {
+        let (code, v, _) = run(&args);
+        assert_eq!(code, 3, "{args:?}");
+        assert!(
+            v["error"]["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("auth login"),
+            "{args:?}"
+        );
+    }
+    let (code, v, _) = run(&["auth", "status", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["schema"], "auth-status/v1");
+    assert_eq!(v["authenticated"], false);
+    assert_eq!(v["method"], "browser-session");
+    assert_eq!(v["client_configured"], false);
+}
+
+#[test]
+fn sign_in_needs_a_client_first() {
+    let (code, v, _) = run(&["auth", "login", "--no-browser", "--json"]);
+    assert_eq!(code, 2);
+    assert!(v["error"]["remedy"]
+        .as_str()
+        .unwrap()
+        .contains("set-client"));
+    let (code, _, _) = run(&[
+        "auth",
+        "set-client",
+        "--client-id",
+        "not-a-client",
+        "--json",
+    ]);
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn bad_arguments_stop_before_anything_is_read() {
+    let h = home();
+    let clip = h.join("clip.mp4");
+    std::fs::write(&clip, vec![0u8; 1000]).unwrap();
+    let gif = h.join("clip.gif");
+    std::fs::write(&gif, vec![0u8; 10]).unwrap();
+    let clip = clip.to_str().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec![
+            "posts",
+            "create",
+            "/nonexistent/clip.mp4",
+            "--caption",
+            "x",
+            "--privacy",
+            "public",
+        ],
+        vec![
+            "posts",
+            "create",
+            gif.to_str().unwrap(),
+            "--caption",
+            "x",
+            "--privacy",
+            "public",
+        ],
+        vec!["posts", "create", clip, "--caption", "x"],
+        vec![
+            "posts",
+            "create",
+            clip,
+            "--caption",
+            "x",
+            "--privacy",
+            "everyone",
+        ],
+        vec![
+            "posts",
+            "create",
+            clip,
+            "--caption",
+            "x",
+            "--publish-at",
+            "2020-01-01T00:00:00Z",
+        ],
+        vec![
+            "posts",
+            "create",
+            clip,
+            "--caption",
+            "x",
+            "--publish-at",
+            "next week",
+        ],
+        vec![
+            "posts",
+            "create",
+            clip,
+            "--caption",
+            "x",
+            "--privacy",
+            "public",
+            "--publish-at",
+            "2099-01-01T00:00:00Z",
+        ],
+        vec![
+            "posts",
+            "create",
+            clip,
+            "--caption",
+            "<b>x</b>",
+            "--privacy",
+            "public",
+        ],
+        vec![
+            "posts",
+            "create",
+            clip,
+            "--caption",
+            "x",
+            "--privacy",
+            "public",
+            "--category",
+            "music",
+        ],
+        vec!["posts", "list", "--since", "2026-13-01"],
+        vec!["posts", "list", "--limit", "0"],
+        vec!["posts", "get", "../../channels"],
+        vec!["posts", "forget", "abc"],
+        vec!["comments", "reply", "Ugtestthread0001", "hello"],
+        vec![
+            "comments",
+            "reply",
+            "vid00000001",
+            "Ugtestthread0001",
+            "hello",
+            "--post",
+            "vid00000002",
+        ],
+        vec![
+            "comments",
+            "reply",
+            "vid00000001",
+            "Ugtestthread0001",
+            "   ",
+        ],
+        vec!["categories", "--region", "USA"],
+        vec!["api", "PATCH", "channels"],
+        vec![
+            "api",
+            "GET",
+            "https://elsewhere.example/youtube/v3/channels",
+        ],
+        vec!["api", "GET", "../oauth2/v3/userinfo"],
+        vec![
+            "config",
+            "set",
+            "api_base",
+            "https://elsewhere.example/youtube/v3",
+        ],
+        vec!["config", "set", "time_zone", "Mars/Olympus"],
+        vec!["config", "set", "nope", "1"],
+    ];
+    for args in cases {
+        let out = yt_in(&h).args(&args).arg("--json").output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        // Ours carry the JSON error document; clap's own (a missing or
+        // conflicting flag) print usage on stderr, the family's default.
+        if out.stdout.is_empty() {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Usage"),
+                "{args:?}"
+            );
+        } else {
+            assert!(
+                json_of(&out.stdout)["error"]["message"].is_string(),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dry_run_upload_needs_no_sign_in() {
+    let h = home();
+    let clip = h.join("clip.mp4");
+    std::fs::write(&clip, vec![0u8; 4096]).unwrap();
+    let out = yt_in(&h)
+        .args([
+            "posts",
+            "create",
+            clip.to_str().unwrap(),
+            "--caption",
+            "Title line\nMore.",
+            "--privacy",
+            "unlisted",
+            "--tag",
+            "pixoo,test",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_of(&out.stdout);
+    assert_eq!(v["schema"], "post-create/v1");
+    assert_eq!(v["status"], "dry_run");
+    assert_eq!(v["title"], "Title line");
+    assert_eq!(
+        v["request"]["snippet"]["tags"],
+        serde_json::json!(["pixoo", "test"])
+    );
+    assert_eq!(v["request"]["status"]["privacyStatus"], "unlisted");
+}
+
+#[test]
+fn config_round_trips_and_shows_no_secret() {
+    let h = home();
+    yt_in(&h)
+        .args([
+            "config",
+            "set",
+            "client_id",
+            "000-test.apps.googleusercontent.com",
+        ])
+        .assert()
+        .success();
+    yt_in(&h)
+        .args(["config", "set", "made_for_kids", "false"])
+        .assert()
+        .success();
+    yt_in(&h)
+        .args(["config", "set", "time_zone", "Asia/Tokyo"])
+        .assert()
+        .success();
+    let out = yt_in(&h)
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    let v = json_of(&out.stdout);
+    assert_eq!(v["schema"], "config/v1");
+    assert_eq!(v["client_id"], "000-test.apps.googleusercontent.com");
+    yt_in(&h)
+        .args(["config", "unset", "client_id"])
+        .assert()
+        .success();
+    let out = yt_in(&h)
+        .args(["config", "path", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_of(&out.stdout)["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("config.json"));
+    // Signed out, but the client is set: status says so without a read.
+    yt_in(&h)
+        .args([
+            "config",
+            "set",
+            "client_id",
+            "000-test.apps.googleusercontent.com",
+        ])
+        .assert()
+        .success();
+    let out = yt_in(&h)
+        .args(["auth", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_of(&out.stdout)["client_configured"], true);
+}
+
+#[test]
+fn a_write_signed_out_stops_before_the_prompt() {
+    let h = home();
+    let clip = h.join("clip.mp4");
+    std::fs::write(&clip, vec![0u8; 1000]).unwrap();
+    let out = yt_in(&h)
+        .args([
+            "posts",
+            "create",
+            clip.to_str().unwrap(),
+            "--caption",
+            "x",
+            "--privacy",
+            "public",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let out = yt_in(&h)
+        .args([
+            "comments",
+            "reply",
+            "vid00000001",
+            "Ugtestthread0001",
+            "hello",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+}

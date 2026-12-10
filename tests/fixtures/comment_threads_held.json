@@ -1,0 +1,45 @@
+{
+  "kind": "youtube#commentThreadListResponse",
+  "etag": "test-etag",
+  "pageInfo": {
+    "totalResults": 1,
+    "resultsPerPage": 100
+  },
+  "items": [
+    {
+      "kind": "youtube#commentThread",
+      "etag": "test-etag",
+      "id": "Ugtestthread0009",
+      "snippet": {
+        "channelId": "UCtestchannel00000000001",
+        "videoId": "vid00000002",
+        "topLevelComment": {
+          "kind": "youtube#comment",
+          "etag": "test-etag",
+          "id": "Ugtestthread0009",
+          "snippet": {
+            "channelId": "UCtestchannel00000000001",
+            "videoId": "vid00000002",
+            "textDisplay": "Check my channel.",
+            "textOriginal": "Check my channel.",
+            "authorDisplayName": "@viewertwo",
+            "authorProfileImageUrl": "https://yt3.ggpht.com/test-avatar",
+            "authorChannelUrl": "http://www.youtube.com/@viewertwo",
+            "authorChannelId": {
+              "value": "UCtestviewer000000000002"
+            },
+            "canRate": true,
+            "viewerRating": "none",
+            "likeCount": 0,
+            "publishedAt": "2026-12-09T07:00:00Z",
+            "updatedAt": "2026-12-09T07:00:00Z",
+            "moderationStatus": "heldForReview"
+          }
+        },
+        "canReply": true,
+        "totalReplyCount": 0,
+        "isPublic": true
+      }
+    }
+  ]
+}
