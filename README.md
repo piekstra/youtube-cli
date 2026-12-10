@@ -33,8 +33,7 @@ keywords. It does not like, follow, subscribe or comment anywhere else.
 | `posts forget <SHA256>` | Remove a file's ledger entry | `upload-forget/v1` |
 | `comments list <POST_ID> [--held]` | A video's comments, each thread with every reply | `comment-list/v1` |
 | `comments unanswered` | Comments by others with no reply of ours after them | `comment-unanswered/v1` |
-| `comments reply <POST_ID> <COMMENT_ID> <TEXT>` | Reply as the channel (`--like` is refused: YouTube's API cannot like a comment) | `channel-update/v1` (not part of `social/v1`) | `channel_id`, `title`, `url`, `status` (`dry_run`, `unchanged` or `updated`), `dry_run`, `changed`, `before` and `after` (`description`, `keywords`, `default_language`), `kept`, `units`, `verified`, and `read_back` when it reads back different |
-| `comment-reply/v1` |
+| `comments reply <POST_ID> <COMMENT_ID> <TEXT>` | Reply as the channel (`--like` is refused: YouTube's API cannot like a comment) | `comment-reply/v1` |
 | `categories [--region CC]` | The category ids `--category` takes | `category-list/v1` |
 | `quota` | What each command costs against the daily quota | `quota/v1` |
 | `api <METHOD> <PATH>` | One request to the Data API as the channel | `api-response/v1` |
@@ -136,14 +135,17 @@ youtube channel set --description-file bio.txt \
   --keyword "pixel art" --keyword pixoo           # asks, sends, reads back
 ```
 
-- `channel set` reads the channel, sends `channels.update` (50 units), and
-  reads the channel back until it shows what was sent. A run that would
-  change nothing sends nothing. `--keyword` replaces every keyword;
+- `channel set` reads the channel, asks, sends `channels.update` (50
+  units), and reads the channel back until every setting shows what was
+  sent. A run that would change nothing asks nothing and sends nothing. A
+  write whose answer fails with a 5xx or a lost connection is read back too,
+  to say whether it landed. `--keyword` replaces every keyword;
   `--no-keywords` removes them.
-- YouTube clears any setting an update leaves out, so the country, the
-  trailer for visitors and the Analytics id go back as they are. It also
-  sets the default language to `en` when an update names none: a channel
-  without one gets `en` unless `--language` names another.
+- YouTube clears any setting an update leaves out, so every setting not
+  being changed goes back exactly as YouTube sent it (the country, the
+  trailer for visitors, the Analytics id, and any it adds). It also sets the
+  default language to `en` when an update names none: a channel without one
+  gets `en` unless `--language` names another.
 - The title, the links box, the banner and the picture are not in the Data
   API's update: set them in YouTube Studio.
 
@@ -181,6 +183,14 @@ The `social/v1` profile. Every document reads back through
 | `comment/v1`, the items of `comment-list/v1` | `platform`, `post_id`, `comment_id`, `author`, `author_id`, `text`, `created_at`, `likes`, `yours`, `url`, `answered` (left out when the thread's replies could not all be read and none of ours is among those that were), `our_reply`, `replies`, `replies_cut`, `held_for_review` |
 | `comment-unanswered/v1` | `posts_checked`, `unanswered` (`platform`, `post_id`, `post_url`, `post`, `comment_id`, `author`, `author_id`, `text`, `created_at`, `replies_cut`), `truncated`, `cut_posts`, `failed_posts`, `held_for_review` |
 | `comment-reply/v1` | `platform`, `post_id`, `comment_id`, `reply_id`, `text`, `url`, `dry_run`; YouTube adds `parent_id`, `in_reply_to`, `created_at`, `held_for_review` |
+
+`channel set` prints `channel-update/v1`, which is this CLI's own and not part
+of `social/v1`: `channel_id`, `title`, `url`, `status` (`dry_run`,
+`unchanged` or `updated`), `dry_run`, `changed`, `before` and `after`
+(`description`, `keywords`, `default_language`), `kept` (the settings sent
+back as they were), `units`, and after a write `verified`. When the channel
+reads back different it adds `read_back` and `mismatched`, and exits 5; when
+YouTube's answer to the write failed but the change landed, `write_error`.
 | `post-create/v1` | `platform`, `id`, `url`, `status` (`scheduled`, `private`, `published`, `processing` or `dry_run`), `dry_run`, `scheduled_at`, `caption`, `video`; YouTube adds `title`, `privacy`, `visibility`, `upload_status`, `resumed`, `verified`, `sha256` |
 | `account/v1`, the items of `account-list/v1` | `platform`, `id`, `name`, `handle`, `url`, `followers`, `following`, `posts`; YouTube adds `views` |
 

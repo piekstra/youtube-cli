@@ -79,6 +79,9 @@ pub struct State {
     pub channel_updates: Vec<Value>,
     /// `channels.update` keeps no keywords, as for ones YouTube cut.
     pub drop_keywords: bool,
+    /// `channels.update` answers this status instead of the channel, after
+    /// applying the change when the flag is set (a 503 that landed).
+    pub update_fails: Option<(u16, bool)>,
 }
 
 pub struct FakeGoogle {
@@ -291,32 +294,25 @@ impl FakeGoogle {
                 let body: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
                 assert_eq!(body["id"], CHANNEL);
                 st.channel_updates.push(body.clone());
+                if let Some((status, false)) = st.update_fails {
+                    return Ok(json_resp(status, json!({"error": {"code": status}})));
+                }
                 let sent = &body["brandingSettings"]["channel"];
                 let mut ch = st.channel.clone();
-                let mut b = serde_json::Map::new();
+                let mut b = sent.as_object().unwrap().clone();
                 b.insert("title".into(), ch["snippet"]["title"].clone());
-                for key in [
-                    "country",
-                    "description",
-                    "keywords",
-                    "trackingAnalyticsAccountId",
-                    "unsubscribedTrailer",
-                ] {
-                    if let Some(v) = sent.get(key) {
-                        if !(key == "keywords" && st.drop_keywords) {
-                            b.insert(key.into(), v.clone());
-                        }
-                    }
+                if st.drop_keywords {
+                    b.remove("keywords");
                 }
-                b.insert(
-                    "defaultLanguage".into(),
-                    sent.get("defaultLanguage").cloned().unwrap_or(json!("en")),
-                );
+                b.entry("defaultLanguage").or_insert(json!("en"));
                 ch["brandingSettings"]["channel"] = Value::Object(b);
                 ch["snippet"]["description"] =
                     sent.get("description").cloned().unwrap_or(json!(""));
                 let old = std::mem::replace(&mut st.channel, ch.clone());
                 st.previous_channel = Some(old);
+                if let Some((status, true)) = st.update_fails {
+                    return Ok(json_resp(status, json!({"error": {"code": status}})));
+                }
                 Ok(json_resp(200, ch))
             }
             ("GET", "playlistItems") => {

@@ -140,31 +140,42 @@ pub fn change(a: &ChannelSetArgs) -> Result<Change, CliError> {
     Ok(c)
 }
 
-fn prompt(c: &Change, title: &str) -> String {
-    let mut parts = Vec::new();
-    if let Some(d) = &c.description {
-        parts.push(format!(
-            "the description ({} characters)",
-            d.chars().count()
-        ));
-    }
-    match &c.keywords {
-        Some(k) if k.is_empty() => parts.push("remove the keywords".into()),
-        Some(k) => parts.push(format!("the keywords ({})", k.len())),
-        None => {}
-    }
-    if let Some(l) = &c.language {
-        parts.push(format!("the default language ({l})"));
-    }
+/// The question before the write, naming what changes.
+fn prompt(changed: &[&str], after: &Settings, title: &str) -> String {
+    let parts: Vec<String> = changed
+        .iter()
+        .map(|c| match *c {
+            "description" => format!(
+                "the description ({} characters)",
+                after.description.chars().count()
+            ),
+            "keywords" if after.keywords.is_empty() => "the keywords (removed)".into(),
+            "keywords" => format!("the keywords ({})", after.keywords.len()),
+            _ => format!(
+                "the default language ({})",
+                after.default_language.as_deref().unwrap_or("none")
+            ),
+        })
+        .collect();
     format!(
         "Change {} of channel {title}? {UPDATE_UNITS} units.",
         parts.join(", ")
     )
 }
 
+/// A failed write that may still have been applied: a 5xx or a lost
+/// connection, with no reason YouTube gave for refusing it.
+fn may_have_landed(e: &CliError) -> bool {
+    e.exit_code() == 5 && e.reason().is_none()
+}
+
 /// The change, checked, sent and read back, as `channel-update/v1`; and
 /// the error to exit with once the document is out, when it was sent but
 /// did not read back as sent.
+///
+/// Whether the question can be asked at all is settled before the Keychain
+/// or the network; the question itself comes after the read, so it names
+/// what changes, and a run that would change nothing asks nothing.
 pub fn set_doc<T: Transport>(
     ctx: &Ctx,
     a: &ChannelSetArgs,
@@ -173,7 +184,11 @@ pub fn set_doc<T: Transport>(
     let change = change(a)?;
     let channel = ctx.channel()?;
     if !a.dry_run {
-        confirm::gate(&ctx.common, a.force, &prompt(&change, &channel.title))?;
+        confirm::require_confirmable(
+            a.force,
+            ctx.common.interactive(),
+            &format!("channel set changes channel {}", channel.title),
+        )?;
     }
     let s = ctx.session(t)?;
     let item = youtube::my_channel_item(&s)?;
@@ -208,13 +223,20 @@ pub fn set_doc<T: Transport>(
         doc["units"] = json!(units);
         return Ok((doc, None));
     }
+    confirm::confirm(a.force, &prompt(&changed, &after, &info.title))?;
 
-    youtube::update_branding(&s, &branding::body(&info.id, &item, &after))?;
+    let body = branding::body(&info.id, &item, &change, &after);
+    let write_failed = match youtube::update_branding(&s, &body) {
+        Ok(_) => None,
+        Err(e) if may_have_landed(&e) => Some(e),
+        Err(e) => return Err(e),
+    };
     units += UPDATE_UNITS;
     // The read-back, a little later when YouTube still serves the old
-    // settings.
-    let mut read = None;
-    let mut failed = None;
+    // settings; also after a write that failed in a way that may have
+    // landed, to say which it was.
+    let mut read: Option<(Settings, Vec<String>)> = None;
+    let mut read_failed = None;
     for wait in std::iter::once(0).chain(READ_BACK_WAITS) {
         if wait > 0 {
             (ctx.sleep)(Duration::from_secs(wait));
@@ -223,42 +245,67 @@ pub fn set_doc<T: Transport>(
         match youtube::my_channel_item(&s) {
             Ok(back) => {
                 let got = Settings::read(&back);
-                let done = got == after;
-                read = Some(got);
+                let mut differ = branding::mismatched(&body, &back);
+                for c in branding::changed(&got, &after) {
+                    if !differ.iter().any(|d| branding::member(c) == d) {
+                        differ.push(branding::member(c).into());
+                    }
+                }
+                let done = differ.is_empty();
+                read = Some((got, differ));
                 if done {
                     break;
                 }
             }
             Err(e) => {
-                failed = Some(e);
+                read_failed = Some(e);
                 break;
             }
         }
     }
-    let verified = read.as_ref() == Some(&after);
+    let verified = read.as_ref().is_some_and(|(_, d)| d.is_empty());
+    doc["units"] = json!(units);
+    if let (Some(e), false) = (&write_failed, verified) {
+        if read.as_ref().is_some_and(|(got, _)| *got == before) {
+            // It reads as it was: the write did not land.
+            return Err(CliError::Upstream(e.message().to_string()).with_remedy(
+                "the channel reads back as it was, so nothing changed; run it again",
+            ));
+        }
+    }
     doc["status"] = json!("updated");
     doc["verified"] = json!(verified);
-    doc["units"] = json!(units);
+    if let Some(e) = &write_failed {
+        doc["write_error"] = json!(e.message());
+        if verified {
+            eprintln!(
+                "warning: YouTube's answer to the change failed ({}), but the channel reads \
+                 back as sent",
+                e.message()
+            );
+        }
+    }
     if verified {
         return Ok((doc, None));
     }
-    let e = match (failed, read) {
+    let e = match (read_failed, read) {
         (Some(e), _) => CliError::Upstream(format!(
-            "YouTube took the change, but reading the channel back failed: {}",
+            "the change was sent, but reading the channel back failed: {}",
             e.message()
         )),
-        (None, Some(got)) => {
-            let differ = branding::changed(&got, &after);
+        (None, Some((got, differ))) => {
             doc["read_back"] = to_json(&got)?;
+            doc["mismatched"] = json!(differ);
             CliError::Upstream(format!(
-                "YouTube took the change, but the channel reads back with a different {}",
-                differ.join(", ").replace('_', " ")
+                "the change was sent, but the channel reads back with a different {}",
+                differ.join(", ")
             ))
         }
         (None, None) => CliError::Upstream("the channel did not read back".into()),
     }
     .with_remedy(format!(
-        "`{BIN} channel` shows what the channel holds now; `read_back` in --json what it read"
+        "`{BIN} channel` shows what the channel holds now; `read_back` and `mismatched` in \
+         --json say what differed"
     ));
     Ok((doc, Some(e)))
 }

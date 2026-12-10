@@ -244,9 +244,10 @@ pub enum ChannelCmd {
     Show,
     /// Change the channel's description, keywords or default language
     /// (channel-update/v1), keeping its other settings. Reads the channel,
-    /// sends the change, and reads it back to confirm. Asks first unless
-    /// --force. 50 units, and about 2 to read before and after; 1 when
-    /// nothing would change. The title, the links and the banner are set in
+    /// asks unless --force (a script without --force is refused before
+    /// any request), sends the change, and reads it back to confirm. 50
+    /// units, and about 2 to read before and after; 1, and no question,
+    /// when nothing would change. The title, the links and the banner are set in
     /// YouTube Studio: the API does not change them.
     Set(ChannelSetArgs),
 }

@@ -4,8 +4,9 @@
 //!
 //! `channels.update` overwrites every writable member of
 //! `brandingSettings.channel`: one a request leaves out is cleared, and a
-//! missing `defaultLanguage` becomes `en`. So the body is built from what the
-//! channel holds now, with only the asked-for members replaced.
+//! missing `defaultLanguage` becomes `en`. So the body is the channel's
+//! `brandingSettings.channel` as read, every member as it was sent to us,
+//! with only the asked-for ones replaced; the read-back checks each one.
 
 use pk_cli_core::CliError;
 use serde::Serialize;
@@ -22,14 +23,11 @@ pub const KEYWORDS_MAX: usize = 500;
 /// none.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
-/// The writable members of `brandingSettings.channel` that `channel set`
-/// does not change, carried over as they are so the update clears none of
-/// them.
-pub const KEPT: &[&str] = &[
-    "country",
-    "trackingAnalyticsAccountId",
-    "unsubscribedTrailer",
-];
+/// The members of `brandingSettings.channel` that `channel set` changes.
+const MANAGED: &[&str] = &["description", "keywords", "defaultLanguage"];
+
+/// The member the update ignores, left out of the body and the check.
+const READ_ONLY: &str = "title";
 
 /// The members `channel set` changes, as the channel holds them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -98,6 +96,14 @@ impl Change {
     }
 }
 
+/// The `brandingSettings.channel` member a name in `changed` stands for.
+pub fn member(changed: &str) -> &str {
+    match changed {
+        "default_language" => "defaultLanguage",
+        other => other,
+    }
+}
+
 /// The members that differ, as the document names them.
 pub fn changed(before: &Settings, after: &Settings) -> Vec<&'static str> {
     let mut out = Vec::new();
@@ -113,35 +119,96 @@ pub fn changed(before: &Settings, after: &Settings) -> Vec<&'static str> {
     out
 }
 
-/// The members of [`KEPT`] the channel has a value for.
-pub fn kept(item: &Value) -> Vec<&'static str> {
-    KEPT.iter()
-        .copied()
-        .filter(|k| present(&item["brandingSettings"]["channel"][*k]))
+/// The members of the channel's `brandingSettings.channel` that the body
+/// carries over as they are (`country`, `unsubscribedTrailer`, …), sorted.
+pub fn kept(item: &Value) -> Vec<String> {
+    item["brandingSettings"]["channel"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| k.as_str() != READ_ONLY && !MANAGED.contains(&k.as_str()) && present(v))
+        .map(|(k, _)| k.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 
-/// The `channels.update` body: the channel's id, and every writable member
-/// of `brandingSettings.channel`, `after`'s three in place of the ones it
-/// holds now. The title is left out: YouTube ignores it here.
-pub fn body(id: &str, item: &Value, after: &Settings) -> Value {
-    let now = &item["brandingSettings"]["channel"];
-    let mut ch = Map::new();
-    for key in KEPT {
-        if present(&now[*key]) {
-            ch.insert((*key).into(), now[*key].clone());
+/// The `channels.update` body: the channel's id and its
+/// `brandingSettings.channel` as read, less the title YouTube ignores
+/// there. A member `change` names is replaced by `after`'s; the rest go back
+/// exactly as YouTube sent them, keywords included, so nothing is cleared
+/// or rewritten that was not asked for. A description or language the
+/// branding settings lacked but the snippet had is sent too.
+pub fn body(id: &str, item: &Value, change: &Change, after: &Settings) -> Value {
+    let mut ch: Map<String, Value> = item["brandingSettings"]["channel"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    ch.remove(READ_ONLY);
+    ch.retain(|_, v| present(v));
+    let mut put = |key: &str, value: Option<Value>, asked: bool| {
+        if asked || !ch.contains_key(key) {
+            match value {
+                Some(v) => ch.insert(key.into(), v),
+                None => ch.remove(key),
+            };
         }
-    }
-    if !after.description.is_empty() {
-        ch.insert("description".into(), json!(after.description));
-    }
-    if !after.keywords.is_empty() {
-        ch.insert("keywords".into(), json!(encode_keywords(&after.keywords)));
-    }
-    if let Some(l) = &after.default_language {
-        ch.insert("defaultLanguage".into(), json!(l));
-    }
+    };
+    put(
+        "description",
+        (!after.description.is_empty()).then(|| json!(after.description)),
+        change.description.is_some(),
+    );
+    put(
+        "keywords",
+        (!after.keywords.is_empty()).then(|| json!(encode_keywords(&after.keywords))),
+        change.keywords.is_some(),
+    );
+    put(
+        "defaultLanguage",
+        after.default_language.as_ref().map(|l| json!(l)),
+        change.language.is_some(),
+    );
     json!({"id": id, "brandingSettings": {"channel": ch}})
+}
+
+/// The members of `body`'s `brandingSettings.channel` that `back` (a
+/// `channels.list` item read after the update) holds differently, and the
+/// ones it holds that the body left out. Keywords are compared as a list
+/// and text with its line ends made `\n`, so YouTube's own spelling of the
+/// same value is not a difference.
+pub fn mismatched(body: &Value, back: &Value) -> Vec<String> {
+    let sent = body["brandingSettings"]["channel"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let got = back["brandingSettings"]["channel"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let same = |key: &str, a: &Value, b: &Value| match key {
+        "keywords" => {
+            parse_keywords(a.as_str().unwrap_or_default())
+                == parse_keywords(b.as_str().unwrap_or_default())
+        }
+        _ => match (a.as_str(), b.as_str()) {
+            (Some(x), Some(y)) => x.replace("\r\n", "\n") == y.replace("\r\n", "\n"),
+            _ => a == b,
+        },
+    };
+    let mut out: Vec<String> = sent
+        .iter()
+        .filter(|(k, v)| !same(k, v, got.get(k.as_str()).unwrap_or(&Value::Null)))
+        .map(|(k, _)| k.clone())
+        .collect();
+    out.extend(
+        got.iter()
+            .filter(|(k, v)| {
+                k.as_str() != READ_ONLY && present(v) && !sent.contains_key(k.as_str())
+            })
+            .map(|(k, _)| k.clone()),
+    );
+    out
 }
 
 /// A description as given: line ends made `\n`, a leading byte-order mark
@@ -339,7 +406,7 @@ mod tests {
             changed(&before, &after),
             ["description", "default_language"]
         );
-        let b = body("UCtestchannel00000000001", &item(), &after);
+        let b = body("UCtestchannel00000000001", &item(), &change, &after);
         assert_eq!(b["id"], "UCtestchannel00000000001");
         let ch = &b["brandingSettings"]["channel"];
         assert_eq!(ch["description"], "New words.");
@@ -351,19 +418,61 @@ mod tests {
         assert!(ch.get("trackingAnalyticsAccountId").is_none());
         assert_eq!(kept(&item()), ["country", "unsubscribedTrailer"]);
 
-        let none = Change {
+        let change = Change {
             keywords: Some(vec![]),
             language: Some("nl".into()),
             ..Change::default()
-        }
-        .apply(&before);
-        let b = body("UCtestchannel00000000001", &item(), &none);
+        };
+        let none = change.apply(&before);
+        let b = body("UCtestchannel00000000001", &item(), &change, &none);
         assert!(b["brandingSettings"]["channel"].get("keywords").is_none());
         assert_eq!(
             b["brandingSettings"]["channel"]["description"],
             "Old words."
         );
         assert_eq!(b["brandingSettings"]["channel"]["defaultLanguage"], "nl");
+    }
+
+    #[test]
+    fn what_was_not_asked_for_goes_back_exactly_as_read() {
+        let mut it = item();
+        let ch = &mut it["brandingSettings"]["channel"];
+        // Keywords this CLI would spell differently, a description with
+        // Windows line ends, and a member the docs do not list.
+        ch["keywords"] = json!("\"foo  bar  pixel");
+        ch["description"] = json!("Line one\r\nLine two");
+        ch["someNewSetting"] = json!("on");
+        let change = Change {
+            language: Some("nl".into()),
+            ..Change::default()
+        };
+        let before = Settings::read(&it);
+        let after = change.apply(&before);
+        assert_eq!(changed(&before, &after), ["default_language"]);
+        let b = body("UCtestchannel00000000001", &it, &change, &after);
+        let sent = &b["brandingSettings"]["channel"];
+        assert_eq!(sent["keywords"], "\"foo  bar  pixel");
+        assert_eq!(sent["description"], "Line one\r\nLine two");
+        assert_eq!(sent["someNewSetting"], "on");
+        assert_eq!(
+            kept(&it),
+            ["country", "someNewSetting", "unsubscribedTrailer"]
+        );
+
+        // The read-back checks every member sent, and one it did not send.
+        let mut back = it.clone();
+        back["brandingSettings"]["channel"] = sent.clone();
+        back["brandingSettings"]["channel"]["title"] = json!("Test Channel");
+        assert!(mismatched(&b, &back).is_empty());
+        back["brandingSettings"]["channel"]["description"] = json!("Line one\nLine two");
+        back["brandingSettings"]["channel"]["keywords"] = json!("\"foo bar pixel\"");
+        assert!(mismatched(&b, &back).is_empty());
+        back["brandingSettings"]["channel"]
+            .as_object_mut()
+            .unwrap()
+            .remove("someNewSetting");
+        back["brandingSettings"]["channel"]["extra"] = json!("x");
+        assert_eq!(mismatched(&b, &back), ["someNewSetting", "extra"]);
     }
 
     #[test]

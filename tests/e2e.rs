@@ -726,12 +726,74 @@ fn a_channel_change_that_reads_back_late_or_different_says_so() {
     assert_eq!(doc["status"], "updated");
     assert_eq!(doc["verified"], false);
     assert_eq!(doc["read_back"]["keywords"], serde_json::json!([]));
+    assert_eq!(doc["mismatched"], serde_json::json!(["keywords"]));
     let e = failure.unwrap();
     assert_eq!(e.exit_code(), 5);
     assert!(e.message().contains("keywords"), "{}", e.message());
     assert_eq!(g.state.borrow().channel_updates.len(), 1);
     assert_eq!(g.count("GET", "/channels"), 4);
     assert!(channel::set_text(&doc).contains("did not read back as sent"));
+}
+
+#[test]
+fn a_channel_change_whose_answer_fails_is_read_back_before_it_is_reported() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let mut a = set_args();
+    a.description = Some("New words.".into());
+
+    // A 503 after YouTube applied it: read back, reported as made, exit 0.
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().update_fails = Some((503, true));
+    let (doc, failure) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert!(failure.is_none());
+    assert_eq!(doc["status"], "updated");
+    assert_eq!(doc["verified"], true);
+    assert!(doc["write_error"].as_str().unwrap().contains("503"));
+    assert_eq!(g.count("PUT", "/channels"), 1);
+
+    // A 503 that changed nothing: it reads as it was, so exit 5 and no
+    // document, with the rerun as the remedy.
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().update_fails = Some((503, false));
+    let e = channel::set_doc(&ctx, &a, &g).unwrap_err();
+    assert_eq!(e.exit_code(), 5);
+    assert!(e.remedy().unwrap().contains("nothing changed"));
+    assert_eq!(g.count("PUT", "/channels"), 1);
+    assert_eq!(g.count("GET", "/channels"), 4);
+
+    // A refusal (400) is not read back: YouTube said why.
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().update_fails = Some((400, false));
+    assert_eq!(channel::set_doc(&ctx, &a, &g).unwrap_err().exit_code(), 5);
+    assert_eq!(g.count("GET", "/channels"), 1);
+}
+
+#[test]
+fn a_setting_this_cli_does_not_know_goes_back_as_it_was() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().channel["brandingSettings"]["channel"]["someNewSetting"] =
+        serde_json::json!("on");
+    let mut a = set_args();
+    a.description = Some("New words.".into());
+    let (doc, failure) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert!(failure.is_none());
+    assert_eq!(doc["verified"], true);
+    assert_eq!(
+        doc["kept"],
+        serde_json::json!(["country", "someNewSetting", "unsubscribedTrailer"])
+    );
+    let st = g.state.borrow();
+    assert_eq!(
+        st.channel_updates[0]["brandingSettings"]["channel"]["someNewSetting"],
+        "on"
+    );
+    assert_eq!(
+        st.channel["brandingSettings"]["channel"]["someNewSetting"],
+        "on"
+    );
 }
 
 #[test]
@@ -758,6 +820,8 @@ fn channel_set_checks_its_arguments_and_asks_before_any_request() {
         channel::set_doc(&ctx, &quoted, &g).unwrap_err().exit_code(),
         2
     );
+    // A script that cannot answer the question stops before the Keychain
+    // and the network, even for a change that would turn out to be none.
     let mut asks = set_args();
     asks.description = Some("New words.".into());
     asks.force = false;

@@ -42,7 +42,7 @@ Bearer`, except the upload.
 | Command | Calls |
 | --- | --- |
 | `channel`, `accounts list`, `auth login` | `GET channels?part=id,snippet,contentDetails,statistics,brandingSettings&mine=true` |
-| `channel set` | `GET channels?…&mine=true`, `PUT channels?part=brandingSettings` with `{"id","brandingSettings":{"channel":{…}}}`, then `GET channels?…&mine=true` until it reads as sent (at most 3 reads, 2 and 4 seconds apart) |
+| `channel set` | `GET channels?…&mine=true`, `PUT channels?part=brandingSettings` with `{"id","brandingSettings":{"channel":{…}}}` (not retried), then `GET channels?…&mine=true` until it reads as sent (at most 3 reads, 2 and 4 seconds apart), also after a 5xx or a lost connection on the PUT |
 | `posts list` | `GET playlistItems?part=snippet,contentDetails&playlistId=<uploads>&maxResults=50`, then `GET videos?part=snippet,status,statistics,contentDetails,fileDetails&id=<up to 50>` |
 | `posts get` | `GET videos?…&id=<id>` |
 | `posts create` | `POST /upload/youtube/v3/videos?uploadType=resumable&part=snippet,status,paidProductPlacementDetails&notifySubscribers=…`, then `PUT <session>` pieces, then `GET videos?id=` |
@@ -128,8 +128,10 @@ YouTube Data API, Channels: update, and the channel resource):
   becomes `en`. The writable members are `description` (at most 1,000
   characters), `keywords` (at most 500 characters together), `country`,
   `defaultLanguage`, `trackingAnalyticsAccountId` and `unsubscribedTrailer`.
-  `channel set` reads the channel first and sends every one it holds, with
-  only the asked-for ones replaced.
+  `channel set` reads the channel first and sends its whole
+  `brandingSettings.channel` back, less the title, with only the asked-for
+  members replaced; the rest go back exactly as read, so a member this list
+  misses survives too. The read-back compares every member sent.
 - **Keywords are one string**, separated by spaces, a keyword with a space
   in quotation marks (`"pixel art" pixoo`). YouTube cuts them at an
   unescaped quotation mark, so `channel set` refuses a keyword holding one.
