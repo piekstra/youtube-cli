@@ -30,7 +30,7 @@ pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0" 
 pk-cli-social = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0" }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
-jiff = "0.2"
+jiff = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
