@@ -728,7 +728,7 @@ fn a_channel_change_that_reads_back_late_or_different_says_so() {
     assert_eq!(doc["read_back"]["keywords"], serde_json::json!([]));
     assert_eq!(
         doc["mismatched"],
-        serde_json::json!({"keywords": {"sent": "pixoo", "read": null}})
+        serde_json::json!({"keywords": {"sent": "pixoo"}})
     );
     let e = failure.unwrap();
     assert_eq!(e.exit_code(), 5);
@@ -736,6 +736,16 @@ fn a_channel_change_that_reads_back_late_or_different_says_so() {
     assert_eq!(g.state.borrow().channel_updates.len(), 1);
     assert_eq!(g.count("GET", "/channels"), 4);
     assert!(channel::set_text(&doc).contains("did not read back as sent"));
+    // The document has no `null` anywhere: an absent value is left out.
+    fn no_null(v: &Value) -> bool {
+        match v {
+            Value::Null => false,
+            Value::Array(a) => a.iter().all(no_null),
+            Value::Object(o) => o.values().all(no_null),
+            _ => true,
+        }
+    }
+    assert!(no_null(&doc), "{doc}");
 }
 
 #[test]
