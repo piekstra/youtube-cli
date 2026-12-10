@@ -78,8 +78,10 @@ to make. In order:
 8. **Sign in**: `youtube auth login`. Pick the account (and, for a Brand
    Account, the channel) that should post, and allow both permissions.
 9. **Set the defaults for new posts** (optional): `youtube config set
-   time_zone Asia/Tokyo`, `youtube config set made_for_kids false`,
-   `youtube config set category_id 22` (`youtube categories` lists ids).
+   time_zone <Area/City>` with your own IANA zone (`Asia/Tokyo`, for
+   example; unset, the machine's zone is used), `youtube config set
+   made_for_kids false`, `youtube config set category_id 22` (`youtube
+   categories` lists ids).
 10. **Check it**: `youtube auth status --check` and `youtube posts list`.
 
 ## Posting
