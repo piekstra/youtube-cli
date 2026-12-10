@@ -278,7 +278,7 @@ pub fn publish_at(
                 ))
             })?;
             civil
-                .to_zoned(zone.clone())
+                .to_zoned_datetime(zone.clone())
                 .map_err(|e| CliError::Usage(format!("--publish-at `{s}`: {e}")))?
                 .timestamp()
         }
