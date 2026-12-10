@@ -67,6 +67,17 @@ fn set_args() -> ChannelSetArgs {
     }
 }
 
+/// No `null` anywhere in `v`: the output contract leaves an absent value
+/// out.
+fn no_null(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Array(a) => a.iter().all(no_null),
+        Value::Object(o) => o.values().all(no_null),
+        _ => true,
+    }
+}
+
 fn uploaded(g: &FakeGoogle) -> Vec<Vec<u8>> {
     g.state
         .borrow()
@@ -736,15 +747,19 @@ fn a_channel_change_that_reads_back_late_or_different_says_so() {
     assert_eq!(g.state.borrow().channel_updates.len(), 1);
     assert_eq!(g.count("GET", "/channels"), 4);
     assert!(channel::set_text(&doc).contains("did not read back as sent"));
-    // The document has no `null` anywhere: an absent value is left out.
-    fn no_null(v: &Value) -> bool {
-        match v {
-            Value::Null => false,
-            Value::Array(a) => a.iter().all(no_null),
-            Value::Object(o) => o.values().all(no_null),
-            _ => true,
-        }
-    }
+    assert!(no_null(&doc), "{doc}");
+
+    // YouTube adds a setting the request did not carry: only `read`.
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().add_on_update = Some(("someNewSetting", serde_json::json!("on")));
+    a.keywords = vec![];
+    let (doc, failure) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert_eq!(doc["verified"], false);
+    assert_eq!(
+        doc["mismatched"],
+        serde_json::json!({"someNewSetting": {"read": "on"}})
+    );
+    assert_eq!(failure.unwrap().exit_code(), 5);
     assert!(no_null(&doc), "{doc}");
 }
 

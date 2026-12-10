@@ -82,6 +82,9 @@ pub struct State {
     /// `channels.update` answers this status instead of the channel, after
     /// applying the change when the flag is set (a 503 that landed).
     pub update_fails: Option<(u16, bool)>,
+    /// `channels.update` also sets this member, which the request did not
+    /// carry.
+    pub add_on_update: Option<(&'static str, Value)>,
 }
 
 pub struct FakeGoogle {
@@ -303,6 +306,9 @@ impl FakeGoogle {
                 b.insert("title".into(), ch["snippet"]["title"].clone());
                 if st.drop_keywords {
                     b.remove("keywords");
+                }
+                if let Some((key, v)) = &st.add_on_update {
+                    b.insert((*key).into(), v.clone());
                 }
                 b.entry("defaultLanguage").or_insert(json!("en"));
                 ch["brandingSettings"]["channel"] = Value::Object(b);
