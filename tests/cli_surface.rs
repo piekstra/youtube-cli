@@ -66,6 +66,8 @@ fn every_help_page_renders() {
         vec!["auth", "set-client"],
         vec!["auth", "key"],
         vec!["channel"],
+        vec!["channel", "show"],
+        vec!["channel", "set"],
         vec!["accounts"],
         vec!["accounts", "list"],
         vec!["posts"],
@@ -126,6 +128,15 @@ fn signed_out_reads_are_exit_3_with_the_sign_in_as_remedy() {
         vec!["comments", "unanswered", "--json"],
         vec!["comments", "list", "vid00000001", "--json"],
         vec!["channel", "--json"],
+        vec!["channel", "show", "--json"],
+        vec![
+            "channel",
+            "set",
+            "--description",
+            "x",
+            "--dry-run",
+            "--json",
+        ],
         vec!["accounts", "list", "--json"],
         vec!["categories", "--json"],
     ] {
@@ -272,6 +283,16 @@ fn bad_arguments_stop_before_anything_is_read() {
             "Ugtestthread0001",
             "   ",
         ],
+        vec!["channel", "set"],
+        vec![
+            "channel",
+            "set",
+            "--description-file",
+            "/nonexistent/bio.txt",
+        ],
+        vec!["channel", "set", "--keyword", "say \"hi\""],
+        vec!["channel", "set", "--language", "e n"],
+        vec!["channel", "set", "--keyword", "a", "--no-keywords"],
         vec!["categories", "--region", "USA"],
         vec!["api", "PATCH", "channels"],
         vec![
@@ -435,6 +456,11 @@ fn a_write_signed_out_stops_before_the_prompt() {
             "hello",
             "--json",
         ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let out = yt_in(&h)
+        .args(["channel", "set", "--description", "x", "--json"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));

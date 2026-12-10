@@ -2,6 +2,7 @@
 //! counts, and answer comments, through the YouTube Data API v3.
 //! Unofficial; not affiliated with or endorsed by YouTube or Google.
 
+pub mod branding;
 pub mod cli;
 pub mod commands;
 pub mod comments;

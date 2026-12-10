@@ -21,14 +21,15 @@ v3. It conforms to piekstra-cli/1 and the `social/v1` profile, on the
 | `src/youtube.rs` | The API calls, and YouTube's resources mapped to `pk_cli_social`'s `Post`, `Comment` and `Account`. YouTube's own fields go in each one's `extra`. |
 | `src/upload.rs` | The checked upload (`Draft`) and the resumable protocol. |
 | `src/ledger.rs` | The upload ledger: one vault entry per file's SHA-256. |
+| `src/branding.rs` | `channel set`'s checks, YouTube's keyword string, and the `channels.update` body that carries the channel's other settings along. |
 | `src/comments.rs` | What waits for an answer (`pk_cli_social::unanswered`), the duplicate-reply check, one-line text. |
 | `tests/support/mod.rs` | A stand-in for Google's OAuth and Data API, serving the fixtures, with an upload session that can drop a piece, go unreachable or expire. |
 | `docs/api.md` | Google's behaviour and traps. Read it before changing sign-in, uploads or comments, and change it in the same commit. |
 
 ## Rules
 
-- **Post nothing for real** from a session. A real upload, reply or sign-in
-  is the owner's. Develop against the stand-in; `--dry-run` shows what would
+- **Post nothing for real** from a session. A real upload, reply, channel
+  change or sign-in is the owner's. Develop against the stand-in; `--dry-run` shows what would
   be sent.
 - **No automated likes, follows, subscriptions or comments** on anyone
   else's videos. Replies go only to comments on the channel's own videos.

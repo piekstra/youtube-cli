@@ -35,6 +35,11 @@ pub const COSTS: &[(&str, &str, &str)] = &[
         "50 units, and about 4 to check and read back",
     ),
     ("channel, accounts list", "channels.list", "1 unit"),
+    (
+        "channel set",
+        "channels.list, channels.update, channels.list",
+        "50 units, and about 2 to read before and after; 1 when nothing would change",
+    ),
     ("categories", "videoCategories.list", "1 unit"),
     ("auth login, auth status --check", "channels.list", "1 unit"),
 ];

@@ -62,7 +62,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     let ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone())?;
     match &cli.command {
         Command::Auth(cmd) => commands::auth::run(&ctx, cmd),
-        Command::Channel => commands::channel::channel(&ctx, &transport()?),
+        Command::Channel(a) => commands::channel::run(&ctx, a, &transport()?),
         Command::Accounts(AccountsCmd::List) => commands::channel::accounts(&ctx, &transport()?),
         Command::Posts(cmd) => commands::posts::run(&ctx, cmd),
         Command::Comments(cmd) => commands::comments::run(&ctx, cmd),

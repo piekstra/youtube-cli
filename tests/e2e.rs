@@ -16,7 +16,8 @@ use pk_cli_social::{read, Account, Comment, CommentReply, Post, PostCreate, Unan
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use youtube::cli::{
-    CommentsListArgs, CreateArgs, ListArgs, LoginArgs, LogoutArgs, ReplyArgs, StatusArgs,
+    ChannelSetArgs, CommentsListArgs, CreateArgs, ListArgs, LoginArgs, LogoutArgs, ReplyArgs,
+    StatusArgs,
 };
 use youtube::commands::{auth, channel, comments, posts};
 use youtube::ledger;
@@ -51,6 +52,18 @@ fn reply_args(args: &[&str]) -> ReplyArgs {
         dry_run: false,
         force: true,
         like: false,
+    }
+}
+
+fn set_args() -> ChannelSetArgs {
+    ChannelSetArgs {
+        description: None,
+        description_file: None,
+        keywords: vec![],
+        no_keywords: false,
+        language: None,
+        dry_run: false,
+        force: true,
     }
 }
 
@@ -584,6 +597,185 @@ fn a_reply_is_checked_sent_once_and_read_back() {
         2
     );
     assert_eq!(g.state.borrow().inserted.len(), 2);
+}
+
+#[test]
+fn channel_set_shows_the_change_sends_it_once_and_reads_it_back() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    let bio = dir.join("bio.txt");
+    std::fs::write(
+        &bio,
+        "Pixel art for a 64 by 64 panel.\r\nNew scenes every week.\n",
+    )
+    .unwrap();
+    let mut a = set_args();
+    a.description_file = Some(bio);
+    a.keywords = vec!["pixel art, pixoo".into(), "led".into()];
+    a.dry_run = true;
+    a.force = false;
+
+    // The dry run reads the channel and sends nothing.
+    let (doc, failure) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert!(failure.is_none());
+    assert_eq!(doc["status"], "dry_run");
+    assert_eq!(
+        doc["changed"],
+        serde_json::json!(["description", "keywords", "default_language"])
+    );
+    assert_eq!(
+        doc["before"]["keywords"],
+        serde_json::json!(["pixel", "test channel"])
+    );
+    assert_eq!(
+        doc["after"]["description"],
+        "Pixel art for a 64 by 64 panel.\nNew scenes every week."
+    );
+    assert_eq!(
+        doc["after"]["keywords"],
+        serde_json::json!(["pixel art", "pixoo", "led"])
+    );
+    assert_eq!(doc["after"]["default_language"], "en");
+    assert_eq!(
+        doc["kept"],
+        serde_json::json!(["country", "unsubscribedTrailer"])
+    );
+    assert_eq!(doc["units"], 1);
+    assert_eq!(
+        (g.count("GET", "/channels"), g.count("PUT", "/channels")),
+        (1, 0)
+    );
+    let text = channel::set_text(&doc);
+    assert!(
+        text.starts_with(
+            "Dry run: would change the description, keywords, default language of Test Channel."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\n  New scenes every week.\n"), "{text}");
+    assert!(
+        text.contains("Keywords: pixel art, pixoo, led (was pixel, test channel)"),
+        "{text}"
+    );
+    assert!(text.contains("Default language: en (was none)"), "{text}");
+
+    // Sent once, with the settings it does not change, then read back.
+    a.dry_run = false;
+    a.force = true;
+    let (doc, failure) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert!(failure.is_none());
+    assert_eq!(doc["status"], "updated");
+    assert_eq!(doc["verified"], true);
+    assert_eq!(doc["units"], 52);
+    {
+        let st = g.state.borrow();
+        assert_eq!(st.channel_updates.len(), 1);
+        let sent = &st.channel_updates[0]["brandingSettings"]["channel"];
+        assert_eq!(sent["keywords"], "\"pixel art\" pixoo led");
+        assert_eq!(sent["country"], "US");
+        assert_eq!(sent["unsubscribedTrailer"], "vid00000001");
+        assert_eq!(sent["defaultLanguage"], "en");
+        assert!(sent.get("title").is_none());
+    }
+    assert!(channel::set_text(&doc).starts_with("Changed the description"));
+
+    // The same again changes nothing and sends nothing.
+    let (doc, _) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert_eq!(doc["status"], "unchanged");
+    assert_eq!(doc["units"], 1);
+    assert_eq!(g.state.borrow().channel_updates.len(), 1);
+
+    // Only the keywords: the new description stays.
+    let mut k = set_args();
+    k.no_keywords = true;
+    let (doc, _) = channel::set_doc(&ctx, &k, &g).unwrap();
+    assert_eq!(doc["changed"], serde_json::json!(["keywords"]));
+    let st = g.state.borrow();
+    let sent = &st.channel_updates[1]["brandingSettings"]["channel"];
+    assert!(sent.get("keywords").is_none());
+    assert_eq!(
+        sent["description"],
+        "Pixel art for a 64 by 64 panel.\nNew scenes every week."
+    );
+}
+
+#[test]
+fn a_channel_change_that_reads_back_late_or_different_says_so() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let mut a = set_args();
+    a.description = Some("New words.".into());
+    a.language = Some("en".into());
+
+    // YouTube serves the old settings once more: the second read confirms.
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().stale_channel_reads = 1;
+    let (doc, failure) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert!(failure.is_none());
+    assert_eq!(doc["verified"], true);
+    assert_eq!(doc["units"], 53);
+    assert_eq!(g.count("GET", "/channels"), 3);
+
+    // YouTube keeps other keywords than were sent: the document says what
+    // it read, and the run ends in exit 5.
+    let g = FakeGoogle::new();
+    g.state.borrow_mut().drop_keywords = true;
+    a.keywords = vec!["pixoo".into()];
+    let (doc, failure) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert_eq!(doc["status"], "updated");
+    assert_eq!(doc["verified"], false);
+    assert_eq!(doc["read_back"]["keywords"], serde_json::json!([]));
+    let e = failure.unwrap();
+    assert_eq!(e.exit_code(), 5);
+    assert!(e.message().contains("keywords"), "{}", e.message());
+    assert_eq!(g.state.borrow().channel_updates.len(), 1);
+    assert_eq!(g.count("GET", "/channels"), 4);
+    assert!(channel::set_text(&doc).contains("did not read back as sent"));
+}
+
+#[test]
+fn channel_set_checks_its_arguments_and_asks_before_any_request() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    let nothing = set_args();
+    assert_eq!(
+        channel::set_doc(&ctx, &nothing, &g)
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    let mut long = set_args();
+    long.description = Some("x".repeat(1001));
+    assert_eq!(
+        channel::set_doc(&ctx, &long, &g).unwrap_err().exit_code(),
+        2
+    );
+    let mut quoted = set_args();
+    quoted.keywords = vec!["say \"hi\"".into()];
+    assert_eq!(
+        channel::set_doc(&ctx, &quoted, &g).unwrap_err().exit_code(),
+        2
+    );
+    let mut asks = set_args();
+    asks.description = Some("New words.".into());
+    asks.force = false;
+    assert_eq!(
+        channel::set_doc(&ctx, &asks, &g).unwrap_err().exit_code(),
+        6
+    );
+    assert_eq!(g.calls(), 0);
+
+    let out = temp_dir();
+    let (signed_out, _) = support::ctx(&out);
+    assert_eq!(
+        channel::set_doc(&signed_out, &asks, &g)
+            .unwrap_err()
+            .exit_code(),
+        3
+    );
+    assert_eq!(g.calls(), 0);
 }
 
 #[test]

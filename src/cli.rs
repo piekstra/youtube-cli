@@ -30,9 +30,10 @@ pub enum Command {
     /// client, and the stored sign-in.
     #[command(subcommand)]
     Auth(AuthCmd),
-    /// The signed-in channel: its id, handle, address and counts
-    /// (channel/v1). 1 unit.
-    Channel,
+    /// The signed-in channel: its id, handle, address, description,
+    /// keywords and counts (channel/v1), 1 unit; `channel set` changes the
+    /// description and keywords.
+    Channel(ChannelArgs),
     /// The signed-in channel as social/v1's account list (account-list/v1).
     /// 1 unit.
     #[command(subcommand)]
@@ -69,8 +70,8 @@ pub enum Command {
 #[derive(Subcommand, Debug)]
 pub enum AuthCmd {
     /// Sign in on Google's page as the account that owns the channel and
-    /// allow youtube to upload and to read and answer comments (PKCE, a
-    /// redirect to this machine).
+    /// allow youtube to upload, to read and answer comments, and to change
+    /// the channel's description (PKCE, a redirect to this machine).
     Login(LoginArgs),
     /// Whether a sign-in is stored and which channel it is (auth-status/v1).
     /// Reads the Keychain only with --check.
@@ -225,6 +226,56 @@ pub struct CreateArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Upload without asking.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ChannelArgs {
+    #[command(subcommand)]
+    pub command: Option<ChannelCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ChannelCmd {
+    /// The signed-in channel (channel/v1), as `youtube channel` shows it.
+    /// 1 unit.
+    Show,
+    /// Change the channel's description, keywords or default language
+    /// (channel-update/v1), keeping its other settings. Reads the channel,
+    /// sends the change, and reads it back to confirm. Asks first unless
+    /// --force. 50 units, and about 2 to read before and after; 1 when
+    /// nothing would change. The title, the links and the banner are set in
+    /// YouTube Studio: the API does not change them.
+    Set(ChannelSetArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ChannelSetArgs {
+    /// The description, at most 1,000 characters.
+    #[arg(long, value_name = "TEXT", conflicts_with = "description_file")]
+    pub description: Option<String>,
+    /// Read the description from a file (UTF-8). Whitespace around it is
+    /// dropped.
+    #[arg(long, value_name = "PATH")]
+    pub description_file: Option<PathBuf>,
+    /// A keyword; repeat it or separate keywords with commas. Replaces the
+    /// channel's keywords; together at most 500 characters.
+    #[arg(long = "keyword", value_name = "KEYWORD")]
+    pub keywords: Vec<String>,
+    /// Remove every keyword.
+    #[arg(long, conflicts_with = "keywords")]
+    pub no_keywords: bool,
+    /// The language of the channel's title and description (BCP-47, `en`).
+    /// An update that names none sets `en`, so a channel without one gets
+    /// `en` unless this names another.
+    #[arg(long, value_name = "TAG")]
+    pub language: Option<String>,
+    /// Read the channel and show what would change, without changing it.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Change it without asking.
     #[arg(long)]
     pub force: bool,
 }
