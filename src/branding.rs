@@ -75,23 +75,30 @@ impl Change {
         self.description.is_none() && self.keywords.is_none() && self.language.is_none()
     }
 
-    /// The settings after the update. A channel with no default language
-    /// gets `en`, since YouTube sets it when the request names none.
+    /// The settings after the update. A description that differs only in the
+    /// whitespace around it is the one the channel has (Studio keeps a
+    /// trailing line end, which is dropped from what is given here). A
+    /// channel with no default language gets `en` when something else
+    /// changes, since YouTube sets it when the request names none; that
+    /// alone is no reason to send one.
     pub fn apply(&self, before: &Settings) -> Settings {
+        let description = match &self.description {
+            Some(d) if d.trim() != before.description.trim() => d.clone(),
+            _ => before.description.clone(),
+        };
+        let keywords = self
+            .keywords
+            .clone()
+            .unwrap_or_else(|| before.keywords.clone());
+        let sends = description != before.description || keywords != before.keywords;
         Settings {
-            description: self
-                .description
-                .clone()
-                .unwrap_or_else(|| before.description.clone()),
-            keywords: self
-                .keywords
-                .clone()
-                .unwrap_or_else(|| before.keywords.clone()),
+            description,
+            keywords,
             default_language: self
                 .language
                 .clone()
                 .or_else(|| before.default_language.clone())
-                .or_else(|| Some(DEFAULT_LANGUAGE.into())),
+                .or_else(|| sends.then(|| DEFAULT_LANGUAGE.into())),
         }
     }
 }
@@ -135,19 +142,20 @@ pub fn kept(item: &Value) -> Vec<String> {
 
 /// The `channels.update` body: the channel's id and its
 /// `brandingSettings.channel` as read, less the title YouTube ignores
-/// there. A member `change` names is replaced by `after`'s; the rest go back
+/// there. A member `after` changes is replaced; the rest go back
 /// exactly as YouTube sent them, keywords included, so nothing is cleared
 /// or rewritten that was not asked for. A description or language the
 /// branding settings lacked but the snippet had is sent too.
-pub fn body(id: &str, item: &Value, change: &Change, after: &Settings) -> Value {
+pub fn body(id: &str, item: &Value, after: &Settings) -> Value {
+    let before = Settings::read(item);
     let mut ch: Map<String, Value> = item["brandingSettings"]["channel"]
         .as_object()
         .cloned()
         .unwrap_or_default();
     ch.remove(READ_ONLY);
     ch.retain(|_, v| present(v));
-    let mut put = |key: &str, value: Option<Value>, asked: bool| {
-        if asked || !ch.contains_key(key) {
+    let mut put = |key: &str, value: Option<Value>, changes: bool| {
+        if changes || !ch.contains_key(key) {
             match value {
                 Some(v) => ch.insert(key.into(), v),
                 None => ch.remove(key),
@@ -157,17 +165,17 @@ pub fn body(id: &str, item: &Value, change: &Change, after: &Settings) -> Value 
     put(
         "description",
         (!after.description.is_empty()).then(|| json!(after.description)),
-        change.description.is_some(),
+        after.description != before.description,
     );
     put(
         "keywords",
         (!after.keywords.is_empty()).then(|| json!(encode_keywords(&after.keywords))),
-        change.keywords.is_some(),
+        after.keywords != before.keywords,
     );
     put(
         "defaultLanguage",
         after.default_language.as_ref().map(|l| json!(l)),
-        change.language.is_some(),
+        after.default_language != before.default_language,
     );
     json!({"id": id, "brandingSettings": {"channel": ch}})
 }
@@ -406,7 +414,7 @@ mod tests {
             changed(&before, &after),
             ["description", "default_language"]
         );
-        let b = body("UCtestchannel00000000001", &item(), &change, &after);
+        let b = body("UCtestchannel00000000001", &item(), &after);
         assert_eq!(b["id"], "UCtestchannel00000000001");
         let ch = &b["brandingSettings"]["channel"];
         assert_eq!(ch["description"], "New words.");
@@ -424,13 +432,49 @@ mod tests {
             ..Change::default()
         };
         let none = change.apply(&before);
-        let b = body("UCtestchannel00000000001", &item(), &change, &none);
+        let b = body("UCtestchannel00000000001", &item(), &none);
         assert!(b["brandingSettings"]["channel"].get("keywords").is_none());
         assert_eq!(
             b["brandingSettings"]["channel"]["description"],
             "Old words."
         );
         assert_eq!(b["brandingSettings"]["channel"]["defaultLanguage"], "nl");
+    }
+
+    #[test]
+    fn whitespace_around_it_or_an_unset_language_alone_is_no_change() {
+        let mut it = item();
+        it["brandingSettings"]["channel"]["description"] = json!("Old words.\n");
+        let before = Settings::read(&it);
+        let same = Change {
+            description: Some("Old words.".into()),
+            ..Change::default()
+        };
+        assert!(changed(&before, &same.apply(&before)).is_empty());
+
+        // With a real change beside it, the description stays as it was read,
+        // and the language YouTube will set is shown.
+        let more = Change {
+            keywords: Some(vec!["pixoo".into()]),
+            ..same
+        };
+        let after = more.apply(&before);
+        assert_eq!(changed(&before, &after), ["keywords", "default_language"]);
+        let b = body("UCtestchannel00000000001", &it, &after);
+        assert_eq!(
+            b["brandingSettings"]["channel"]["description"],
+            "Old words.\n"
+        );
+
+        // A language asked for is a change of its own.
+        let language = Change {
+            language: Some("en".into()),
+            ..Change::default()
+        };
+        assert_eq!(
+            changed(&before, &language.apply(&before)),
+            ["default_language"]
+        );
     }
 
     #[test]
@@ -449,7 +493,7 @@ mod tests {
         let before = Settings::read(&it);
         let after = change.apply(&before);
         assert_eq!(changed(&before, &after), ["default_language"]);
-        let b = body("UCtestchannel00000000001", &it, &change, &after);
+        let b = body("UCtestchannel00000000001", &it, &after);
         let sent = &b["brandingSettings"]["channel"];
         assert_eq!(sent["keywords"], "\"foo  bar  pixel");
         assert_eq!(sent["description"], "Line one\r\nLine two");

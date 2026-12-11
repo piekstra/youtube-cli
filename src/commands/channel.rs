@@ -225,7 +225,7 @@ pub fn set_doc<T: Transport>(
     }
     confirm::confirm(a.force, &prompt(&changed, &after, &info.title))?;
 
-    let body = branding::body(&info.id, &item, &change, &after);
+    let body = branding::body(&info.id, &item, &after);
     let write_failed = match youtube::update_branding(&s, &body) {
         Ok(_) => None,
         Err(e) if may_have_landed(&e) => Some(e),
@@ -297,13 +297,18 @@ pub fn set_doc<T: Transport>(
             doc["read_back"] = to_json(&got)?;
             let sent = &body["brandingSettings"]["channel"];
             let read = &back["brandingSettings"]["channel"];
+            // Each side's value, left out where the setting is absent:
+            // the output contract has no `null` here.
             doc["mismatched"] = differ
                 .iter()
                 .map(|m| {
-                    (
-                        m.clone(),
-                        json!({"sent": sent[m.as_str()], "read": read[m.as_str()]}),
-                    )
+                    let mut side = serde_json::Map::new();
+                    for (name, from) in [("sent", sent), ("read", read)] {
+                        if let Some(v) = from.get(m.as_str()).filter(|v| !v.is_null()) {
+                            side.insert(name.into(), v.clone());
+                        }
+                    }
+                    (m.clone(), Value::Object(side))
                 })
                 .collect::<serde_json::Map<_, _>>()
                 .into();

@@ -145,7 +145,8 @@ youtube channel set --description-file bio.txt \
   being changed goes back exactly as YouTube sent it (the country, the
   trailer for visitors, the Analytics id, and any it adds). It also sets the
   default language to `en` when an update names none: a channel without one
-  gets `en` unless `--language` names another.
+  gets `en` unless `--language` names another. That alone, or whitespace
+  around the description, is not a change worth sending.
 - The title, the links box, the banner and the picture are not in the Data
   API's update: set them in YouTube Studio.
 
@@ -193,7 +194,7 @@ of `social/v1`: `channel_id`, `title`, `url`, `status` (`dry_run`,
 back as they were), `units`, and after a write `verified`. When the channel
 reads back different it adds `read_back` (the three as read) and
 `mismatched` (each setting that differs, with what was `sent` and what was
-`read`), and exits 5. When YouTube's answer to the write failed but the
+`read`, either left out where the setting is absent), and exits 5. When YouTube's answer to the write failed but the
 change landed, it adds `write_error`.
 
 Ids are strings and times RFC 3339 in UTC. An optional field is left out,
