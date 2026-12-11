@@ -225,7 +225,7 @@ pub fn set_doc<T: Transport>(
     }
     confirm::confirm(a.force, &prompt(&changed, &after, &info.title))?;
 
-    let body = branding::body(&info.id, &item, &change, &after);
+    let body = branding::body(&info.id, &item, &after);
     let write_failed = match youtube::update_branding(&s, &body) {
         Ok(_) => None,
         Err(e) if may_have_landed(&e) => Some(e),

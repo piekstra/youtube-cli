@@ -145,7 +145,8 @@ youtube channel set --description-file bio.txt \
   being changed goes back exactly as YouTube sent it (the country, the
   trailer for visitors, the Analytics id, and any it adds). It also sets the
   default language to `en` when an update names none: a channel without one
-  gets `en` unless `--language` names another.
+  gets `en` unless `--language` names another. That alone, or whitespace
+  around the description, is not a change worth sending.
 - The title, the links box, the banner and the picture are not in the Data
   API's update: set them in YouTube Studio.
 

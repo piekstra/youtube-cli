@@ -712,6 +712,25 @@ fn channel_set_shows_the_change_sends_it_once_and_reads_it_back() {
 }
 
 #[test]
+fn a_description_already_set_in_studio_is_not_sent_again() {
+    let dir = temp_dir();
+    let (ctx, _) = signed_in(&dir);
+    let g = FakeGoogle::new();
+    // Pasted in Studio: a trailing line end, and no default language.
+    g.state.borrow_mut().channel["brandingSettings"]["channel"]["description"] =
+        serde_json::json!("Pixel art.\n");
+    let mut a = set_args();
+    a.description = Some("Pixel art.".into());
+    let (doc, failure) = channel::set_doc(&ctx, &a, &g).unwrap();
+    assert!(failure.is_none());
+    assert_eq!(doc["status"], "unchanged");
+    assert_eq!(doc["changed"], serde_json::json!([]));
+    assert_eq!(doc["units"], 1);
+    assert_eq!(g.count("PUT", "/channels"), 0);
+    assert!(no_null(&doc), "{doc}");
+}
+
+#[test]
 fn a_channel_change_that_reads_back_late_or_different_says_so() {
     let dir = temp_dir();
     let (ctx, _) = signed_in(&dir);
