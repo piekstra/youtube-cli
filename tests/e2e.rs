@@ -1132,23 +1132,30 @@ fn the_way_back_to_0_1_and_up_again_gives_back_working_profiles() {
     let shell_home = temp_dir();
     std::fs::create_dir_all(shell_home.join(".config")).unwrap();
     std::os::unix::fs::symlink(&dir, shell_home.join(".config/youtube")).unwrap();
-    let run = |script: &str| {
-        std::process::Command::new("sh")
+    // Nothing of this machine's environment: a `youtube` line in a block
+    // would fail here, not reach an installed one and the real Keychain.
+    let run = |script: &str| -> Result<(), String> {
+        let out = std::process::Command::new("/bin/sh")
             .args(["-c", script])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .env("HOME", &shell_home)
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        out.status
             .success()
+            .then_some(())
+            .ok_or_else(|| format!("{}: {said}\n{script}", out.status))
     };
     let files = || {
         ["", ".profiles", ".pre-profiles"]
             .map(|end| std::fs::read(at(&format!("config.json{end}"))).ok())
     };
     let twice = |script: &str| {
-        assert!(run(script), "{script}");
+        run(script).unwrap_or_else(|e| panic!("{e}"));
         let after = files();
-        assert!(!run(script), "a second run stops: {script}");
+        assert!(run(script).is_err(), "a second run stops: {script}");
         assert_eq!(files(), after, "a second run changes nothing: {script}");
     };
     let [back, up] = rollback_steps();
@@ -1163,7 +1170,7 @@ fn the_way_back_to_0_1_and_up_again_gives_back_working_profiles() {
     std::fs::write(at("config.json"), old.to_string()).unwrap();
 
     // Run once more after 0.1 wrote: the saved profiles are still there.
-    assert!(!run(&back));
+    assert!(run(&back).is_err());
     assert_eq!(json("config.json.profiles"), upgraded);
     assert_eq!(json("config.json"), old);
 
@@ -1195,10 +1202,19 @@ fn the_way_back_to_0_1_and_up_again_gives_back_working_profiles() {
     std::fs::remove_file(at("config.json.pre-profiles")).unwrap();
     let now = json("config.json");
     for _ in 0..2 {
-        assert!(!run(&back));
+        assert!(run(&back).is_err());
         assert_eq!(json("config.json"), now);
         assert_eq!(json("config.json.profiles"), now);
     }
+    // 0.1 wrote nothing: this version's file is not kept as 0.1's.
+    twice(&up);
+    assert_eq!(json("config.json"), now);
+    assert!(!at("config.json.pre-profiles").exists());
+
+    // 0.1 wrote its own: that is kept, also when its channel's title looks
+    // like the key.
+    assert!(run(&back).is_err());
+    old["channel"]["title"] = "profiles".into();
     std::fs::write(at("config.json"), old.to_string()).unwrap();
     twice(&up);
     assert_eq!(json("config.json"), now);

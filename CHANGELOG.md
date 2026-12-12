@@ -88,36 +88,60 @@ profiles are never overwritten. With no `config.json.pre-profiles` the last
 `cp` fails: the config is saved all the same, and `config.json` stays as it
 is.
 
-Then install 0.1.x. It uses the sign-in the adopted profile uses, with its
-upload ledger. If that sign-in was removed, or there was no
-`config.json.pre-profiles`, it can ask for `auth login`. The sign-ins and
-ledgers of the other profiles stay in the vault, out of its reach. What
-`config set`, `config unset` and `auth set-client` changed in this version is
-not in the restored file: run them again.
+Then install 0.1.x and, before any other command, run:
+
+```
+youtube auth status --check
+```
+
+0.1.x and the adopted profile share one stored sign-in, but the channel it
+belongs to is recorded in `config.json`. If the adopted profile signed in to
+another channel since the upgrade, the restored file still names the earlier
+one: `posts create` would ask about that channel and post to the other. The
+check compares the two. If it names another channel, or finds no sign-in, run
+`youtube auth login`.
+
+0.1.x also uses the adopted profile's upload ledger. The sign-ins and ledgers
+of the other profiles stay in the vault, out of its reach. What `config set`,
+`config unset` and `auth set-client` changed in this version is not in the
+restored file: run them again.
 
 To come back, upgrade, and before running any other command:
 
 ```sh
 test -e ~/.config/youtube/config.json.profiles &&
-  cp ~/.config/youtube/config.json ~/.config/youtube/config.json.pre-profiles &&
+  { grep -q '"profiles" *:' ~/.config/youtube/config.json ||
+    cp ~/.config/youtube/config.json ~/.config/youtube/config.json.pre-profiles; } &&
   mv ~/.config/youtube/config.json.profiles ~/.config/youtube/config.json
 ```
 
-This keeps what 0.1.x wrote last for another way back, and puts the profiles
-back. Run again, it stops at the `test` too. Every profile has its sign-in,
-channel and ledger again, and nothing needs adopting. What 0.1.x changed in
-its config is not in the restored file:
+Then, before any other command with the adopted profile, run:
+
+```
+youtube --profile <NAME> auth status --check
+```
+
+If `auth login` ran in 0.1.x, the shared sign-in may act as another channel
+than the one this file records, and `posts create` would show one channel and
+post to the other. So after an `auth login` or `auth logout` in 0.1.x, or when
+the check fails, run `youtube --profile <NAME> auth login` before anything
+else with that profile. The other profiles are as they were, and nothing
+needs adopting again. If no profile had adopted the sign-in, `youtube
+profiles adopt <NAME>` and then `auth login` keep what 0.1.x posted in its
+ledger.
+
+The block keeps what 0.1.x wrote last for another way back. A `config.json`
+that still has `profiles` is this version's, which 0.1.x never changed, and is
+not kept as 0.1.x's. Run again, the block stops at the `test` too. What 0.1.x
+changed in its config is not in the restored file:
 
 - `config set` and `config unset`: run them again.
 - `auth set-client`, or `auth logout --forget`, which removes the client: run
-  `youtube auth set-client` again, with the client's id and secret.
-- `auth login` and `auth logout`: run `youtube --profile <NAME> auth login`
-  for the adopted profile. With no adopted profile, run `youtube profiles
-  adopt <NAME>` first to keep a sign-in made in 0.1.x.
+  `youtube auth set-client` again, with the client's id and secret, before
+  `auth login`.
 
-`youtube --profile <NAME> auth status --check` then says whether a profile
-works. If you stay on 0.1.x, delete `config.json.profiles`: it names the
-channels and the OAuth client id, and no youtube command removes it.
+If you stay on 0.1.x, delete `config.json.profiles`: it names the channels
+and the OAuth client id, and no youtube command removes it.
 
 About `config.json.pre-profiles`:
 
