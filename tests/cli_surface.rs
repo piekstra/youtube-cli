@@ -540,19 +540,19 @@ const ACCOUNT_COMMANDS: &[&[&str]] = &[
 
 #[test]
 fn an_account_command_without_profile_is_exit_2_listing_the_profiles() {
-    // None configured: the remedy names `profiles add`.
+    // None configured: the remedy names `profiles add` and `adopt`.
     for args in ACCOUNT_COMMANDS {
         let (code, v, _) = run(&[args, &["--json"][..]].concat());
         assert_eq!(code, 2, "{args:?}");
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(msg.contains("--profile <NAME>"), "{args:?}: {msg}");
-        assert!(
-            v["error"]["remedy"]
-                .as_str()
-                .unwrap()
-                .contains("youtube profiles add"),
-            "{args:?}"
-        );
+        let remedy = v["error"]["remedy"].as_str().unwrap();
+        for c in [
+            "youtube profiles add <NAME>",
+            "youtube profiles adopt <NAME>",
+        ] {
+            assert!(remedy.contains(c), "{args:?}: {remedy}");
+        }
     }
     // Two configured, none named: both listed, neither picked.
     let h = profiled_home();

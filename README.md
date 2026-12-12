@@ -264,7 +264,9 @@ with reason `quota_exceeded`, and is not retried. A rate limit is retried.
   upload is open, its session's address.
 - `youtube --profile <NAME> auth logout` revokes that profile's grant at
   Google and removes its sign-in. `--forget` also removes the OAuth client,
-  which every profile shares. `profiles remove <NAME>` removes a profile's
+  which every profile shares, once no other sign-in is stored, and the
+  Keychain key once the vault is empty. It keeps the profile's upload
+  ledger, and the key with it. `profiles remove <NAME>` removes a profile's
   sign-in and ledger from this machine without revoking the grant.
 - On an install from before profiles, the first `auth login` or `auth
   logout` of the adopted profile copies the settings as they were to

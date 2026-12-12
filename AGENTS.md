@@ -4,7 +4,7 @@
 their counts, and reads and answers comments, through the YouTube Data API
 v3. It conforms to piekstra-cli/1 and the `social/v1` profile, on the
 `pk-cli-*` crates from [cli-common](https://github.com/piekstra/cli-common)
-(v0.50.0: byte bodies in the transport for uploads since v0.45.0,
+(v0.51.0: byte bodies in the transport for uploads since v0.45.0,
 `pk-cli-social`, the profile's types and its answered rule, and the
 required `--profile` with the `profiles` command since v0.48.0).
 
@@ -73,6 +73,14 @@ runs its closure twice when a renewal holds the lock. `posts create` writes
 its ledger entry under the refresh and config locks, after checking the
 profile is still there (`record_open`), so a rename never leaves one under
 the old name.
+
+`auth logout --forget` goes by the vault's entries, not the profile list:
+the shared client goes only when no sign-in is left (`client_kept`, under
+the refresh and config locks), and the key only when no entry is
+(`Vault::clear_if_empty`, never `clear`). The upload ledger stays, since it
+is what stops a second post; only `profiles remove` and `posts forget`
+delete it. A message about files that do not decrypt names the vault's
+directory.
 
 A command the CLI prints carries the profile: `ProfileUse::command`, or
 `--profile <NAME>` where no profile is known.

@@ -93,7 +93,8 @@ pub enum AuthCmd {
     /// Reads the Keychain only with --check.
     Status(StatusArgs),
     /// Remove the profile's stored sign-in and revoke it at Google. --forget
-    /// also removes the OAuth client, which every profile shares.
+    /// also removes the OAuth client, which every profile shares, once no
+    /// other sign-in needs it.
     Logout(LogoutArgs),
     /// Store the OAuth client: its id in the config, its secret, read from
     /// standard input, in the Keychain vault. Every profile signs in through
@@ -131,8 +132,9 @@ pub struct LogoutArgs {
     /// Keep the grant at Google: remove the sign-in from this machine only.
     #[arg(long)]
     pub keep_grant: bool,
-    /// Also remove the OAuth client (its id and secret), which every profile
-    /// shares.
+    /// Also remove the OAuth client (its id and secret) when no other sign-in
+    /// is left to need it, and the vault's Keychain key when the vault is
+    /// empty. The profile's upload ledger stays; `profiles remove` deletes it.
     #[arg(long)]
     pub forget: bool,
 }

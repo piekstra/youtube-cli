@@ -59,8 +59,15 @@ shared by every profile.
 - `posts forget` removes a ledger entry that does not read; its document
   then has no `title`. Such an entry's error has the reason
   `ledger_entry_unreadable`.
+- `auth logout --forget` removes the shared OAuth client only when no other
+  sign-in is stored, and says which ones keep it. It used to remove it
+  always, which would leave every other profile unable to renew. Once the
+  vault is empty it also removes the vault's Keychain key
+  (`vault_key_removed` in its document). The upload ledger stays, and keeps
+  the key: delete it with `profiles remove`.
+- A note about vault files that do not decrypt names their directory.
 - Commands named in messages, remedies and help carry `--profile`.
-- cli-common v0.46.0 to v0.50.0.
+- cli-common v0.46.0 to v0.51.0.
 
 ### Rolling back to 0.1.x
 

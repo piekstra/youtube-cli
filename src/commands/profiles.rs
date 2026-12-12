@@ -93,8 +93,9 @@ impl Host<'_> {
         if m.unreadable > 0 {
             (self.note)(&format!(
                 "note: the vault holds {} file(s) that do not decrypt, left as they are; they \
-                 may belong to any profile",
-                m.unreadable
+                 may belong to any profile. They are in {}, to delete there by hand",
+                m.unreadable,
+                self.vault.place()
             ));
         }
     }
@@ -383,6 +384,12 @@ mod tests {
         }
         fn count(&self) -> Result<usize, CliError> {
             self.inner.count()
+        }
+        fn clear_if_empty(&self) -> Result<bool, CliError> {
+            self.inner.clear_if_empty()
+        }
+        fn place(&self) -> String {
+            self.inner.place()
         }
         fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError> {
             if self

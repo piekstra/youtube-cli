@@ -53,6 +53,11 @@ pub trait Vault: Send + Sync {
     fn contains(&self, name: &str) -> Result<bool, CliError>;
     /// How many entries there are, by their files: reads no key.
     fn count(&self) -> Result<usize, CliError>;
+    /// Remove the key when no entry is left; whether it did. Reads no key.
+    fn clear_if_empty(&self) -> Result<bool, CliError>;
+    /// Where the entries' files are, for a message about ones only their
+    /// owner can remove.
+    fn place(&self) -> String;
     /// Move every `<from>/…` entry to `<to>/…`.
     fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError>;
     /// Remove every `<name>/…` entry.
@@ -92,6 +97,12 @@ impl Vault for pk_cli_auth::vault::Vault {
             }
         }
         Ok(n)
+    }
+    fn clear_if_empty(&self) -> Result<bool, CliError> {
+        pk_cli_auth::vault::Vault::clear_if_empty(self)
+    }
+    fn place(&self) -> String {
+        self.dir().display().to_string()
     }
     fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError> {
         pk_cli_auth::vault::Vault::rename_profile(self, from, to)
@@ -165,6 +176,12 @@ impl Vault for MemoryVault {
     }
     fn count(&self) -> Result<usize, CliError> {
         Ok(self.len())
+    }
+    fn clear_if_empty(&self) -> Result<bool, CliError> {
+        Ok(self.is_empty())
+    }
+    fn place(&self) -> String {
+        "memory".into()
     }
     fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError> {
         let (from, to) = (format!("{from}/"), format!("{to}/"));

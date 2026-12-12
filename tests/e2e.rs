@@ -1099,14 +1099,87 @@ fn forget_leaves_a_sign_in_no_profile_has_adopted() {
         &g,
     )
     .unwrap();
-    // `--forget` took the profile's sign-in and the shared client, and only
-    // those: the earlier sign-in is still there to adopt.
-    assert!(!vault.contains(SIGNIN).unwrap());
-    assert!(vault.read(yvault::CLIENT_SECRET).unwrap().is_none());
+    // `--forget` took the profile's sign-in and only that: the earlier one is
+    // still there to adopt, and the client both others renew with stays.
     assert_eq!(
         vault.names().unwrap(),
-        ["gone/signin", "gone/upload/aa", yvault::SIGNIN]
+        [
+            yvault::CLIENT_SECRET,
+            "gone/signin",
+            "gone/upload/aa",
+            yvault::SIGNIN
+        ]
     );
+    assert!(ctx.config().unwrap().client_id.is_some());
+}
+
+/// `--forget` over cli-common's own vault, with its key in memory: whether
+/// the shared client and the key are still there afterwards.
+fn forget_beside(others: &[&str], damaged: bool) -> (bool, bool, Vec<String>) {
+    use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault as Sealed};
+    use std::sync::Arc;
+
+    struct Shared(Arc<MemoryKeys>);
+    impl KeyStore for Shared {
+        fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, value: &Secret) -> Result<(), CliError> {
+            self.0.set(account, value)
+        }
+        fn delete(&self, account: &str) -> Result<bool, CliError> {
+            self.0.delete(account)
+        }
+    }
+
+    let dir = temp_dir();
+    let (mut ctx, memory) = signed_in(&dir);
+    let keys = Arc::new(MemoryKeys::new());
+    let sealed = Arc::new(Sealed::new(Shared(keys.clone()), dir.join("vault")));
+    for n in memory.names().unwrap() {
+        let value = memory.read(&n).unwrap().unwrap();
+        sealed.put(&n, &value).unwrap();
+    }
+    for n in others {
+        sealed.put(n, &Secret::new("kept")).unwrap();
+    }
+    if damaged {
+        std::fs::write(dir.join("vault/damaged.pkv"), "not an entry").unwrap();
+    }
+    ctx.vault = sealed.clone();
+    let args = LogoutArgs {
+        keep_grant: true,
+        forget: true,
+    };
+    auth::logout_with(&ctx, &args, &FakeGoogle::new()).unwrap();
+    let client = sealed.contains(yvault::CLIENT_SECRET).unwrap();
+    assert_eq!(client, ctx.config().unwrap().client_id.is_some());
+    assert!(!sealed.contains(SIGNIN).unwrap());
+    let key = keys.get(pk_cli_auth::vault::KEY_ACCOUNT).unwrap().is_some();
+    (client, key, sealed.names().unwrap())
+}
+
+#[test]
+fn forget_takes_the_client_and_the_key_only_when_nothing_needs_them() {
+    // Nothing else: the client goes, then the key.
+    assert_eq!(forget_beside(&[], false), (false, false, vec![]));
+    // The upload ledger stays, so the key does; the client has no use.
+    assert_eq!(
+        forget_beside(&["work/upload/aa"], false),
+        (false, true, vec!["work/upload/aa".to_string()])
+    );
+    // Another sign-in, named by no configured profile, needs both.
+    assert_eq!(
+        forget_beside(&["gone/signin"], false),
+        (
+            true,
+            true,
+            vec![yvault::CLIENT_SECRET.to_string(), "gone/signin".to_string()]
+        )
+    );
+    // A file that does not decrypt may be a sign-in.
+    let (client, key, _) = forget_beside(&[], true);
+    assert!(client && key);
 }
 
 /// A sign-in whose profile another command changes while the browser is
@@ -1246,8 +1319,9 @@ fn a_logout_keeps_what_another_command_stored_meanwhile() {
     auth::logout_with(&ctx, &forget(), &FakeGoogle::new()).unwrap();
     assert!(vault.contains(SIGNIN).unwrap());
     assert_eq!(ctx.channel().unwrap().id, CHANNEL);
-    // The client was not replaced, so `--forget` took it.
-    assert!(ctx.config().unwrap().client_id.is_none());
+    // That sign-in renews through the client, so `--forget` left it.
+    assert!(ctx.config().unwrap().client_id.is_some());
+    assert!(vault.contains(yvault::CLIENT_SECRET).unwrap());
 
     // The profile removed meanwhile: refused, and not brought back.
     let dir = temp_dir();

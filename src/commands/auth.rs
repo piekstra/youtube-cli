@@ -349,6 +349,11 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
         }
     }
     let removed = ctx.lock.forget(|| ctx.vault.delete(&prof.signin))?;
+    if a.forget {
+        // The key is read here, if at all, so a Keychain dialog does not wait
+        // while the locks below are held. `client_kept` looks again.
+        client_kept(ctx)?;
+    }
     let change = |now: &mut Config| {
         let prof = ctx.unchanged(now)?;
         // A sign-in finished meanwhile keeps the channel it recorded.
@@ -356,31 +361,41 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
         if !ctx.vault.contains(&prof.signin)? {
             now.set_channel_of(&prof.name, None)?;
         }
-        // So does a client stored meanwhile, with its secret.
-        let forget_client = a.forget && now.client_id == cfg.client_id;
-        if forget_client {
-            now.client_id = None;
+        // So does a client stored meanwhile, with its secret, and one another
+        // sign-in needs.
+        if !a.forget || now.client_id != cfg.client_id {
+            return Ok((false, None));
         }
-        Ok(forget_client)
+        let kept = client_kept(ctx)?;
+        if kept.is_some() {
+            return Ok((false, kept));
+        }
+        now.client_id = None;
+        Ok((ctx.vault.delete(vault::CLIENT_SECRET)?, None))
     };
-    let forget_client = if a.forget {
-        crate::config::update_dropping_copy(&ctx.store, change)?
+    let (client_removed, client_kept) = if a.forget {
+        // Under the refresh lock no rename moves a sign-in while the entries
+        // are listed. A sign-in stored after that meets the config without
+        // its client, refuses and takes itself back (`undo_signin`).
+        ctx.lock
+            .hold(|| crate::config::update_dropping_copy(&ctx.store, change))?
     } else {
         ctx.update_config(change)?
     };
-    let client_removed = forget_client && ctx.vault.delete(vault::CLIENT_SECRET)?;
+    let key_removed = a.forget && ctx.vault.clear_if_empty()?;
     let mut v = json!({
         "profile": prof.name.as_str(),
         "removed": removed,
         "revoked": revoked,
         "client_removed": client_removed,
+        "vault_key_removed": key_removed,
     });
     if let Some(e) = &revoke_error {
         v["revoke_error"] = json!(e.message());
     }
     output::emit(ctx.json(), "auth-logout", v, |v| {
         println!(
-            "{}{}{}",
+            "{}{}{}{}",
             if v["removed"] == true {
                 "Signed out"
             } else {
@@ -395,9 +410,17 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
                 "; the OAuth client is removed"
             } else {
                 ""
+            },
+            if v["vault_key_removed"] == true {
+                "; the vault is empty, and its Keychain key is removed"
+            } else {
+                ""
             }
         );
     });
+    if let Some(why) = client_kept {
+        ctx.note(format!("note: the OAuth client is kept: {why}"));
+    }
     if let Some(e) = revoke_error {
         eprintln!(
             "warning: revoking at Google failed ({}); remove youtube's access at {}",
@@ -406,6 +429,49 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
         );
     }
     Ok(())
+}
+
+/// Why `--forget` leaves the shared OAuth client, or `None` when nothing
+/// needs it. Every sign-in does, whether or not a configured profile names it
+/// (one not yet adopted, one a rename moved without committing), so this goes
+/// by the vault's entries and not by the profiles. An upload ledger does not.
+/// Reads the key only when there are entries besides the client's secret.
+fn client_kept(ctx: &Ctx) -> Result<Option<String>, CliError> {
+    let files = ctx.vault.count()?;
+    if files == usize::from(ctx.vault.contains(vault::CLIENT_SECRET)?) {
+        return Ok(None);
+    }
+    let names = match ctx.vault.names() {
+        Ok(names) => names,
+        Err(e) => {
+            return Ok(Some(format!(
+                "whether another sign-in needs it could not be read ({e}); the vault's files are \
+                 in {}",
+                ctx.vault.place()
+            )))
+        }
+    };
+    let signins: Vec<&str> = names
+        .iter()
+        .filter_map(|n| match n.as_str() {
+            vault::SIGNIN => Some("the one from before profiles"),
+            n => n.strip_suffix("/signin"),
+        })
+        .collect();
+    if !signins.is_empty() {
+        return Ok(Some(format!(
+            "other sign-ins need it ({})",
+            signins.join(", ")
+        )));
+    }
+    let unreadable = files.saturating_sub(names.len());
+    Ok((unreadable > 0).then(|| {
+        format!(
+            "{unreadable} file(s) in the vault do not decrypt and may be sign-ins; they are in \
+             {}, to delete there by hand",
+            ctx.vault.place()
+        )
+    }))
 }
 
 /// RFC 7009 revocation. `true` when Google revoked it, `false` when it was

@@ -580,6 +580,12 @@ impl Vault for SignedInAgain {
     fn count(&self) -> Result<usize, CliError> {
         self.inner.count()
     }
+    fn clear_if_empty(&self) -> Result<bool, CliError> {
+        self.inner.clear_if_empty()
+    }
+    fn place(&self) -> String {
+        self.inner.place()
+    }
     fn rename_profile(&self, from: &str, to: &str) -> Result<vault::ProfileMove, CliError> {
         self.inner.rename_profile(from, to)
     }
