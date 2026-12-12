@@ -1075,6 +1075,152 @@ fn the_adopted_profile_uses_the_earlier_sign_in_where_it_is() {
     assert_eq!(ctx.session(&g).err().unwrap().exit_code(), 3);
 }
 
+/// The `sh` blocks under "Rolling back to 0.1.x" in CHANGELOG.md: the way
+/// back to 0.1, then the way up again.
+#[cfg(unix)]
+fn rollback_steps() -> [String; 2] {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/CHANGELOG.md");
+    let text = std::fs::read_to_string(path).unwrap();
+    let section = text.split_once("### Rolling back to 0.1.x").unwrap().1;
+    let section = section.split("\n## ").next().unwrap();
+    let blocks: Vec<String> = section
+        .split("```sh")
+        .skip(1)
+        .map(|block| block.split_once("```").unwrap().0.to_string())
+        .collect();
+    blocks.try_into().unwrap()
+}
+
+/// The documented steps as written, each run twice, with what 0.1 writes in
+/// between.
+#[cfg(unix)]
+#[test]
+fn the_way_back_to_0_1_and_up_again_gives_back_working_profiles() {
+    let dir = temp_dir();
+    let (mut ctx, vault) = signed_in(&dir);
+    let at = |f: &str| dir.join(f);
+    let json =
+        |f: &str| -> Value { serde_json::from_slice(&std::fs::read(at(f)).unwrap()).unwrap() };
+    let tokens = yvault::load_tokens(vault.as_ref(), SIGNIN)
+        .unwrap()
+        .unwrap();
+    let channel = ctx.channel().unwrap();
+
+    // An install of 0.1: one sign-in, its channel at the top level.
+    vault.delete(SIGNIN).unwrap();
+    yvault::save_tokens(vault.as_ref(), yvault::SIGNIN, &tokens).unwrap();
+    let mut old = json("config.json");
+    old.as_object_mut().unwrap().remove("profiles");
+    old["channel"] = serde_json::to_value(&channel).unwrap();
+    std::fs::write(at("config.json"), old.to_string()).unwrap();
+
+    // Upgraded: `work` adopts it and signs in again, `home` is added.
+    let (work, home) = (profile("work"), profile("home"));
+    ctx.update_config(|c| c.profiles.adopt_legacy(work.clone(), yvault::SIGNIN))
+        .unwrap();
+    ctx.update_config(|c| {
+        c.profiles.add(home.clone());
+        c.set_channel_of(&work, Some(channel.clone()))?;
+        c.set_channel_of(&home, Some(channel.clone()))
+    })
+    .unwrap();
+    yvault::save_tokens(vault.as_ref(), "home/signin", &tokens).unwrap();
+    let upgraded = json("config.json");
+    assert!(upgraded.get("channel").is_none());
+
+    // `~/.config/youtube` is the test's directory.
+    let shell_home = temp_dir();
+    std::fs::create_dir_all(shell_home.join(".config")).unwrap();
+    std::os::unix::fs::symlink(&dir, shell_home.join(".config/youtube")).unwrap();
+    // Nothing of this machine's environment: a `youtube` line in a block
+    // would fail here, not reach an installed one and the real Keychain.
+    let run = |script: &str| -> Result<(), String> {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &shell_home)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        out.status
+            .success()
+            .then_some(())
+            .ok_or_else(|| format!("{}: {said}\n{script}", out.status))
+    };
+    let files = || {
+        ["", ".profiles", ".pre-profiles"]
+            .map(|end| std::fs::read(at(&format!("config.json{end}"))).ok())
+    };
+    let twice = |script: &str| {
+        run(script).unwrap_or_else(|e| panic!("{e}"));
+        let after = files();
+        assert!(run(script).is_err(), "a second run stops: {script}");
+        assert_eq!(files(), after, "a second run changes nothing: {script}");
+    };
+    let [back, up] = rollback_steps();
+
+    // Back to 0.1, which finds its channel, and writes the config.
+    twice(&back);
+    assert_eq!(json("config.json.profiles"), upgraded);
+    let mut old = json("config.json");
+    assert_eq!(old["channel"]["id"], CHANNEL);
+    assert!(old.get("profiles").is_none());
+    old["time_zone"] = "Europe/Paris".into();
+    std::fs::write(at("config.json"), old.to_string()).unwrap();
+
+    // Run once more after 0.1 wrote: the saved profiles are still there.
+    assert!(run(&back).is_err());
+    assert_eq!(json("config.json.profiles"), upgraded);
+    assert_eq!(json("config.json"), old);
+
+    twice(&up);
+    assert!(!at("config.json.profiles").exists());
+    assert_eq!(json("config.json"), upgraded);
+    let cfg = ctx.config().unwrap();
+    for (name, signin, uploads) in [
+        (&work, yvault::SIGNIN, "upload/"),
+        (&home, "home/signin", "home/upload/"),
+    ] {
+        let prof = ProfileUse::of(&cfg.profiles, name.clone());
+        assert_eq!(
+            (prof.signin.as_str(), prof.uploads.as_str()),
+            (signin, uploads)
+        );
+        ctx.profile = Some(prof);
+        assert_eq!(ctx.channel().unwrap(), channel);
+        let g = FakeGoogle::new();
+        auth::status_with(&ctx, &StatusArgs { check: true }, &g).unwrap();
+        assert_eq!(g.calls(), 1, "{name}");
+    }
+    // A later change leaves the copy: what 0.1 wrote last, for another way
+    // back.
+    ctx.update_config(|c| c.set("category_id", "22")).unwrap();
+    assert_eq!(json("config.json.pre-profiles"), old);
+
+    // With no copy to restore, the profiles are saved and come back too.
+    std::fs::remove_file(at("config.json.pre-profiles")).unwrap();
+    let now = json("config.json");
+    for _ in 0..2 {
+        assert!(run(&back).is_err());
+        assert_eq!(json("config.json"), now);
+        assert_eq!(json("config.json.profiles"), now);
+    }
+    // 0.1 wrote nothing: this version's file is not kept as 0.1's.
+    twice(&up);
+    assert_eq!(json("config.json"), now);
+    assert!(!at("config.json.pre-profiles").exists());
+
+    // 0.1 wrote its own: that is kept, also when its channel's title looks
+    // like the key.
+    assert!(run(&back).is_err());
+    old["channel"]["title"] = "profiles".into();
+    std::fs::write(at("config.json"), old.to_string()).unwrap();
+    twice(&up);
+    assert_eq!(json("config.json"), now);
+    assert_eq!(json("config.json.pre-profiles"), old);
+}
+
 #[test]
 fn forget_leaves_a_sign_in_no_profile_has_adopted() {
     let dir = temp_dir();
