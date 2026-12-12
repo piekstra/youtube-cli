@@ -485,10 +485,10 @@ pub fn send_file<T: Transport>(
                         "the upload stopped at {at} of {total} bytes: {}",
                         e.message()
                     ))
-                    .with_remedy(
-                        "run the same `youtube posts create` again within a week; it resumes \
-                         from there",
-                    ));
+                    .with_remedy(format!(
+                        "run the same `{} …` again within a week; it resumes from there",
+                        s.profile.command("posts create")
+                    )));
                 }
                 (s.sleep)(Duration::from_secs(1 << failures.min(5)));
                 // Ask what arrived before sending more.
@@ -505,7 +505,10 @@ pub fn send_file<T: Transport>(
             return Err(CliError::Upstream(format!(
                 "YouTube's upload session stopped taking bytes at {at} of {total}"
             ))
-            .with_remedy("run the same `youtube posts create` again; it resumes from there"));
+            .with_remedy(format!(
+                "run the same `{} …` again; it resumes from there",
+                s.profile.command("posts create")
+            )));
         }
     }
 }

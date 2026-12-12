@@ -8,7 +8,7 @@ use pk_cli_core::transport::Transport;
 use pk_cli_core::{confirm, output, CliError};
 use serde_json::{json, Value};
 
-use super::{exit_after_document, to_json, Ctx, BIN};
+use super::{exit_after_document, to_json, Ctx};
 use crate::branding::{self, Change, Settings};
 use crate::cli::{CategoriesArgs, ChannelArgs, ChannelCmd, ChannelSetArgs};
 use crate::youtube;
@@ -324,7 +324,8 @@ pub fn set_doc<T: Transport>(
     }
     .with_remedy(format!(
         "`mismatched` in --json gives what was sent and what reads back for each setting \
-         that differs; `{BIN} channel` shows the description and keywords now"
+         that differs; `{}` shows the description and keywords now",
+        ctx.profile()?.command("channel")
     ));
     Ok((doc, Some(e)))
 }

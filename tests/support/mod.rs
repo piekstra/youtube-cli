@@ -535,3 +535,62 @@ pub fn video_file(dir: &Path, name: &str, len: usize) -> PathBuf {
     std::fs::write(&p, bytes).unwrap();
     p
 }
+
+/// The stand-in, with something another command does while a request is on
+/// its way: `during` runs before each request is answered.
+pub struct Meanwhile<F: Fn(&HttpRequest)> {
+    pub google: FakeGoogle,
+    pub during: F,
+}
+
+impl<F: Fn(&HttpRequest)> Transport for Meanwhile<F> {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, CliError> {
+        (self.during)(&request);
+        self.google.send(request).await
+    }
+}
+
+/// A vault in which another command writes `entry` again right after this
+/// one deletes it.
+pub struct SignedInAgain {
+    pub inner: Arc<MemoryVault>,
+    pub entry: &'static str,
+}
+
+impl Vault for SignedInAgain {
+    fn read(&self, name: &str) -> Result<Option<Secret>, CliError> {
+        self.inner.read(name)
+    }
+    fn write(&self, name: &str, value: &Secret) -> Result<(), CliError> {
+        self.inner.write(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<bool, CliError> {
+        let removed = self.inner.delete(name)?;
+        if name == self.entry {
+            self.inner.write(name, &Secret::new("signed in again"))?;
+        }
+        Ok(removed)
+    }
+    fn names(&self) -> Result<Vec<String>, CliError> {
+        self.inner.names()
+    }
+    fn contains(&self, name: &str) -> Result<bool, CliError> {
+        self.inner.contains(name)
+    }
+    fn count(&self) -> Result<usize, CliError> {
+        self.inner.count()
+    }
+    fn rename_profile(&self, from: &str, to: &str) -> Result<vault::ProfileMove, CliError> {
+        self.inner.rename_profile(from, to)
+    }
+    fn remove_profile(&self, name: &str) -> Result<vault::ProfileMove, CliError> {
+        self.inner.remove_profile(name)
+    }
+}
+
+/// The test's config file, as another command opens it.
+pub fn store(dir: &Path) -> ConfigStore {
+    ConfigStore::new("youtube")
+        .with_override(Some(dir.join("config.json")))
+        .with_lock_dir(dir)
+}

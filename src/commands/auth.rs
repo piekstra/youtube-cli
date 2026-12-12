@@ -130,14 +130,20 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
             ctx.client(&cfg)?,
             cfg.api_base().to_string(),
             cfg.upload_base().to_string(),
-            prof.signin.clone(),
+            prof.clone(),
             tokens.clone(),
         );
         s.sleep = ctx.sleep;
         youtube::my_channel(&s)?
     };
-    ctx.lock
-        .store_signin(|| vault::save_tokens(ctx.vault.as_ref(), &prof.signin, &tokens))?;
+    // What this sign-in replaces, and what it stored, for putting it back if
+    // the config then refuses the channel. An earlier sign-in that does not
+    // read is none: replacing it is the remedy its error names.
+    let (previous, stored) = ctx.lock.store_signin(|| {
+        let previous = ctx.vault.read(&prof.signin).ok().flatten();
+        vault::save_tokens(ctx.vault.as_ref(), &prof.signin, &tokens)?;
+        Ok((previous, ctx.vault.read(&prof.signin)?))
+    })?;
     let recorded = ctx.update_profile(|now, prof| {
         if now.client_id != cfg.client_id {
             return Err(CliError::Other(
@@ -162,10 +168,12 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
     let before = match recorded {
         Ok(before) => before,
         Err(e) => {
-            if let Err(left) = drop_unowned_signin(ctx, &prof.signin) {
-                ctx.note(format!(
-                    "note: the new sign-in could not be removed from the vault: {left}"
-                ));
+            if let Err(left) = undo_signin(ctx, prof, previous.as_ref(), stored.as_ref()) {
+                eprintln!(
+                    "warning: the new sign-in could not be taken back out of the vault ({left}); \
+                     `{}` before using this profile",
+                    prof.login()
+                );
             }
             return Err(e);
         }
@@ -200,18 +208,42 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
     Ok(())
 }
 
-/// Remove the sign-in stored at `entry` when no profile keeps its own there:
-/// its profile was removed or renamed during the sign-in, and nothing else
-/// would ever remove it.
-fn drop_unowned_signin(ctx: &Ctx, entry: &str) -> Result<(), CliError> {
-    let profiles = ctx.config()?.profiles;
-    let owned = profiles
-        .names()
-        .any(|n| ProfileUse::of(&profiles, n.clone()).signin == entry);
-    if !owned {
-        ctx.lock.forget(|| ctx.vault.delete(entry))?;
-    }
-    Ok(())
+/// Take back a sign-in the config refused to record, so no profile acts as
+/// one channel while its record names another: the sign-in it replaced is put
+/// back, or, with none, or no profile left to own it, the entry is removed.
+/// A rename meanwhile moves the new sign-in, so every profile's entry is
+/// looked at. Only one that still holds what this run `stored` is touched: a
+/// sign-in finished since is not undone.
+fn undo_signin(
+    ctx: &Ctx,
+    prof: &ProfileUse,
+    previous: Option<&Secret>,
+    stored: Option<&Secret>,
+) -> Result<(), CliError> {
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    ctx.lock.hold(|| {
+        let profiles = ctx.config()?.profiles;
+        let owned: Vec<String> = profiles
+            .names()
+            .map(|n| ProfileUse::of(&profiles, n.clone()).signin)
+            .collect();
+        let orphan = (!owned.contains(&prof.signin)).then_some(&prof.signin);
+        for entry in owned.iter().chain(orphan) {
+            let now = ctx.vault.read(entry).ok().flatten();
+            if now.as_ref().map(Secret::expose) != Some(stored.expose()) {
+                continue;
+            }
+            match previous {
+                Some(p) if orphan != Some(entry) => ctx.vault.write(entry, p)?,
+                _ => {
+                    ctx.vault.delete(entry)?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn status(ctx: &Ctx, a: &StatusArgs) -> Result<(), CliError> {
@@ -317,22 +349,26 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
         }
     }
     let removed = ctx.lock.forget(|| ctx.vault.delete(&prof.signin))?;
-    let mut client_removed = false;
-    if a.forget {
-        client_removed = ctx.vault.delete(vault::CLIENT_SECRET)?;
-    }
-    ctx.update_profile(|now, prof| {
+    let change = |now: &mut Config| {
+        let prof = ctx.unchanged(now)?;
         // A sign-in finished meanwhile keeps the channel it recorded.
         // `contains` looks for a file; it reads no key.
         if !ctx.vault.contains(&prof.signin)? {
             now.set_channel_of(&prof.name, None)?;
         }
-        // So does a client stored meanwhile.
-        if a.forget && now.client_id == cfg.client_id {
+        // So does a client stored meanwhile, with its secret.
+        let forget_client = a.forget && now.client_id == cfg.client_id;
+        if forget_client {
             now.client_id = None;
         }
-        Ok(())
-    })?;
+        Ok(forget_client)
+    };
+    let forget_client = if a.forget {
+        crate::config::update_dropping_copy(&ctx.store, change)?
+    } else {
+        ctx.update_config(change)?
+    };
+    let client_removed = forget_client && ctx.vault.delete(vault::CLIENT_SECRET)?;
     let mut v = json!({
         "profile": prof.name.as_str(),
         "removed": removed,

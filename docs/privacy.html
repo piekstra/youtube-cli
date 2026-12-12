@@ -50,7 +50,14 @@ comment on anyone else's content.</p>
     key is held by your operating system's keychain (the macOS Keychain on a
     Mac).</li>
   <li><strong>A settings file</strong>: the OAuth client's id, the channel's
-    id and title, and your defaults for new posts.</li>
+    id, title, uploads playlist and granted permissions for each profile,
+    and your defaults for new posts.</li>
+  <li><strong>A copy of the settings file</strong>,
+    <code>config.json.pre-profiles</code>, only if you signed in with a
+    version older than 0.2.0: the settings as they were before profiles (the
+    OAuth client's id, the channel's id, title, uploads playlist and granted
+    permissions, and your defaults), kept so that you can go back to that
+    version. It holds no token and no secret.</li>
   <li><strong>An upload record</strong>, in the same encrypted store: for
     each file you upload, its SHA-256 fingerprint, size and title, the
     upload's address while it is in progress, the video's id, and when it
@@ -79,7 +86,12 @@ requirements.</p>
 <ul>
   <li><code>youtube --profile &lt;NAME&gt; auth logout</code> revokes the sign-in at Google and
     deletes it from your computer. <code>youtube --profile &lt;NAME&gt; auth logout --forget</code>
-    also deletes the OAuth client.</li>
+    also deletes the OAuth client and the copy of the earlier settings.</li>
+  <li><code>youtube profiles remove &lt;NAME&gt;</code> deletes a profile with
+    its sign-in, its upload record and its channel from your computer, without
+    revoking the sign-in at Google. For the profile that adopted the sign-in
+    of an older version it also deletes the copy of the earlier settings.
+    A plain <code>auth logout</code> leaves that copy.</li>
   <li>You can also revoke youtube-cli's access at any time in your Google
     Account's security settings:
     <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.
@@ -88,8 +100,8 @@ requirements.</p>
   <li><code>youtube --profile &lt;NAME&gt; posts forget &lt;sha256&gt;</code> deletes one entry of
     the upload record.</li>
   <li>Everything youtube-cli keeps is in the folder
-    <code>~/.config/youtube</code> (the settings file and the encrypted
-    store) and in one keychain item, <code>piekstra.youtube</code>, holding
+    <code>~/.config/youtube</code> (the settings file, its copy, empty
+    lock files and the encrypted store) and in one keychain item, <code>piekstra.youtube</code>, holding
     the store's key. Deleting both removes all of it.</li>
 </ul>
 

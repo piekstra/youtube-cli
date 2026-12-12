@@ -15,7 +15,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::Secret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -69,6 +69,10 @@ pub fn sha256_file(path: &Path) -> Result<String, CliError> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The ledger holds an entry for the file, but it does not read. The caller
+/// names the command that removes it, as its profile runs it.
+pub const UNREADABLE: Reason = Reason::Provider("ledger_entry_unreadable");
+
 fn name(prefix: &str, sha256: &str) -> String {
     format!("{prefix}{sha256}")
 }
@@ -78,10 +82,8 @@ pub fn load(vault: &dyn Vault, prefix: &str, sha256: &str) -> Result<Option<Entr
         return Ok(None);
     };
     serde_json::from_str(text.expose()).map(Some).map_err(|_| {
-        CliError::Other(format!(
-            "the upload ledger's entry for this file does not read; `youtube posts forget \
-             {sha256}` removes it"
-        ))
+        CliError::Other(format!("the upload ledger's entry {sha256} does not read"))
+            .because(UNREADABLE)
     })
 }
 

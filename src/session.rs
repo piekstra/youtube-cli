@@ -12,6 +12,7 @@ use pk_cli_core::{block_on, CliError, Reason};
 use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
+use crate::commands::ProfileUse;
 use crate::vault::{self, Vault};
 
 pub const BIN: &str = "youtube";
@@ -71,9 +72,9 @@ pub struct Session<'a, T: Transport> {
     pub client: Client,
     pub api_base: String,
     pub upload_base: String,
-    /// The vault entry the profile's sign-in is kept in, where a renewal
-    /// reads and writes it.
-    pub signin: String,
+    /// The profile the requests act as: a renewal reads and writes its
+    /// sign-in's vault entry.
+    pub profile: ProfileUse,
     tokens: RefCell<TokenSet>,
     /// How a wait between tries is spent; the tests pass one that returns.
     pub sleep: fn(Duration),
@@ -90,7 +91,7 @@ impl<'a, T: Transport> Session<'a, T> {
         client: Client,
         api_base: String,
         upload_base: String,
-        signin: String,
+        profile: ProfileUse,
         tokens: TokenSet,
     ) -> Self {
         Session {
@@ -100,7 +101,7 @@ impl<'a, T: Transport> Session<'a, T> {
             client,
             api_base,
             upload_base,
-            signin,
+            profile,
             tokens: RefCell::new(tokens),
             sleep: std::thread::sleep,
         }
@@ -126,10 +127,10 @@ impl<'a, T: Transport> Session<'a, T> {
     pub fn renew(&self, refused: Option<&str>) -> Result<(), CliError> {
         let fresh = self.lock.renew(
             || {
-                vault::load_tokens(self.vault, &self.signin)?.ok_or_else(|| {
+                vault::load_tokens(self.vault, &self.profile.signin)?.ok_or_else(|| {
                     CliError::Auth("the sign-in was removed".into())
                         .because(Reason::NoCredential)
-                        .with_remedy(login_remedy())
+                        .with_remedy(format!("sign in again with `{}`", self.profile.login()))
                 })
             },
             |latest| match refused {
@@ -140,7 +141,7 @@ impl<'a, T: Transport> Session<'a, T> {
                 let refresh = latest.refresh_token().ok_or_else(|| {
                     CliError::Auth("the stored sign-in has no refresh token".into())
                         .because(Reason::CredentialRefused)
-                        .with_remedy(login_remedy())
+                        .with_remedy(format!("sign in again with `{}`", self.profile.login()))
                 })?;
                 let oauth = OAuthClient::new(self.transport, BIN, env!("CARGO_PKG_VERSION"));
                 let answer = block_on(oauth.token(
@@ -157,13 +158,13 @@ impl<'a, T: Transport> Session<'a, T> {
                             e.message()
                         ))
                         .because(Reason::CredentialRefused)
-                        .with_remedy(login_remedy())
+                        .with_remedy(format!("sign in again with `{}`", self.profile.login()))
                     } else {
                         e
                     }
                 })?;
                 let fresh = TokenSet::from_response(answer, now(), Some(&latest));
-                vault::save_tokens(self.vault, &self.signin, &fresh)?;
+                vault::save_tokens(self.vault, &self.profile.signin, &fresh)?;
                 Ok(fresh)
             },
         )?;

@@ -37,7 +37,10 @@ signs in through the same Google Cloud project, and so shares its quota.
 A profile's sign-in and upload ledger are vault entries under its name, so
 adding a profile asks the Keychain for nothing new. An install from before
 profiles had one sign-in; `youtube profiles adopt <NAME>` names it, leaving
-it where it is (no Keychain dialog, no new sign-in).
+it where it is (no Keychain dialog, no new sign-in). Adopt it before adding
+profiles: its upload ledger is what stops a video posted before from being
+posted again, and a new profile does not use it. `profiles add` says so
+while nothing has adopted it.
 
 ## Commands
 
@@ -73,7 +76,8 @@ Every command takes `--json` and prints one JSON document. Every write
 a method other than GET) asks first, takes `--force` to skip the question,
 and exits 6 when it cannot ask. `posts create`, `comments reply`, `channel
 set` and `posts forget` take `--dry-run`. Exit codes: 0 ok, 1 other, 2 usage, 3 auth, 4 not found,
-5 upstream (YouTube, the network, the quota), 6 confirmation required.
+5 upstream (YouTube, the network, the quota) or the config lock still held
+after 10 seconds (the config was not changed; run it again), 6 confirmation required.
 
 ## Owner steps
 
@@ -261,7 +265,13 @@ with reason `quota_exceeded`, and is not retried. A rate limit is retried.
 - `youtube --profile <NAME> auth logout` revokes that profile's grant at
   Google and removes its sign-in. `--forget` also removes the OAuth client,
   which every profile shares. `profiles remove <NAME>` removes a profile's
-  sign-in and ledger from this machine without revoking the grant. You can also remove access at
+  sign-in and ledger from this machine without revoking the grant.
+- On an install from before profiles, the first `auth login` or `auth
+  logout` of the adopted profile copies the settings as they were to
+  `config.json.pre-profiles`, beside `config.json`: the OAuth client's id,
+  the channel's id, title and uploads playlist, the granted scopes and the
+  defaults for new posts, and no secret. `auth logout --forget`, and `profiles
+  remove` of that profile, delete it. You can also remove access at
   myaccount.google.com/connections.
 - Use of the YouTube API is subject to the
   [YouTube Terms of Service](https://www.youtube.com/t/terms), the

@@ -68,8 +68,8 @@ pub enum Command {
     /// (quota/v1). Makes no request.
     Quota,
     /// One request to the YouTube Data API as the signed-in channel:
-    /// `youtube api GET 'channels?part=snippet&mine=true'`. A method other
-    /// than GET asks first unless --force.
+    /// `youtube --profile <NAME> api GET 'channels?part=snippet&mine=true'`.
+    /// A method other than GET asks first unless --force.
     Api(ApiArgs),
     /// Non-secret settings: the OAuth client id and defaults for new posts,
     /// shared by every profile. Needs no --profile.
@@ -213,7 +213,7 @@ pub struct CreateArgs {
     /// A tag; repeat it or separate tags with commas.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
-    /// The category id (`youtube categories`); default the configured
+    /// The category id (`youtube --profile <NAME> categories`); default the configured
     /// category_id, else YouTube's.
     #[arg(long, value_name = "ID")]
     pub category: Option<String>,
@@ -257,7 +257,7 @@ pub struct ChannelArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ChannelCmd {
-    /// The signed-in channel (channel/v1), as `youtube channel` shows it.
+    /// The signed-in channel (channel/v1), as `channel` alone shows it.
     /// 1 unit.
     Show,
     /// Change the channel's description, keywords or default language
@@ -395,7 +395,7 @@ impl ReplyArgs {
             [comment, text] => {
                 let post = self.post.as_deref().ok_or_else(|| {
                     CliError::Usage(
-                        "name the video: `comments reply <POST_ID> <COMMENT_ID> <TEXT>`, or \
+                        "name the video: `youtube --profile <NAME> comments reply <POST_ID> <COMMENT_ID> <TEXT>`, or \
                          --post <POST_ID>"
                             .into(),
                     )

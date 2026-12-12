@@ -9,7 +9,7 @@ use pk_cli_core::{confirm, output, CliError, Reason};
 use pk_cli_social::{CommentReply, FailedPost, Post, Waiting};
 use serde_json::{json, Value};
 
-use super::{check_id, to_json, transport, Ctx};
+use super::{check_id, to_json, transport, Ctx, ProfileUse};
 use crate::cli::{CommentsCmd, CommentsListArgs, ReplyArgs};
 use crate::comments::{self, one_line};
 use crate::google;
@@ -141,7 +141,10 @@ fn print_comment(c: &Value, depth: usize) {
 
 pub fn unanswered<T: Transport>(ctx: &Ctx, t: &T) -> Result<(), CliError> {
     let doc = unanswered_doc(ctx, t)?;
-    output::emit(ctx.json(), "comment-unanswered", doc, print_unanswered);
+    let profile = ctx.profile()?;
+    output::emit(ctx.json(), "comment-unanswered", doc, |v| {
+        print_unanswered(v, profile)
+    });
     Ok(())
 }
 
@@ -211,7 +214,7 @@ pub fn unanswered_doc<T: Transport>(ctx: &Ctx, t: &T) -> Result<Value, CliError>
     ))
 }
 
-fn print_unanswered(v: &Value) {
+fn print_unanswered(v: &Value, profile: &ProfileUse) {
     {
         let rows = v["unanswered"].as_array().cloned().unwrap_or_default();
         if rows.is_empty() {
@@ -240,9 +243,12 @@ fn print_unanswered(v: &Value) {
                 one_line(r["text"].as_str().unwrap_or_default(), 300)
             );
             println!(
-                "  youtube comments reply {} {} \"…\"",
-                r["post_id"].as_str().unwrap_or("-"),
-                r["comment_id"].as_str().unwrap_or("-")
+                "  {}",
+                profile.command(&format!(
+                    "comments reply {} {} \"…\"",
+                    r["post_id"].as_str().unwrap_or("-"),
+                    r["comment_id"].as_str().unwrap_or("-")
+                ))
             );
         }
         if v["held_for_review"].as_u64().unwrap_or(0) > 0 {
@@ -333,7 +339,8 @@ pub fn reply_doc<T: Transport>(ctx: &Ctx, a: &ReplyArgs, t: &T) -> Result<Value,
             e.message()
         ))
         .with_remedy(format!(
-            "check `youtube comments list {post_id}` before replying again"
+            "check `{}` before replying again",
+            s.profile.command(&format!("comments list {post_id}"))
         ))
     })?;
     let readback = youtube::comment(&back, post_id, &channel.id)?;

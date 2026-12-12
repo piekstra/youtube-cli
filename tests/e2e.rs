@@ -8,7 +8,9 @@ mod support;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
+use pk_cli_config::profile::ProfileName;
 use pk_cli_core::CliError;
+use pk_cli_secrets::Secret;
 use support::*;
 
 use pk_cli_core::output::tagged;
@@ -1034,7 +1036,6 @@ fn every_document_reads_as_social_v1() {
 
 #[test]
 fn the_adopted_profile_uses_the_earlier_sign_in_where_it_is() {
-    use pk_cli_config::profile::ProfileName;
     use youtube::commands::ProfileUse;
     let dir = temp_dir();
     // What the CLI kept before profiles: the sign-in at `signin`, the
@@ -1083,6 +1084,11 @@ fn forget_leaves_a_sign_in_no_profile_has_adopted() {
         .unwrap()
         .unwrap();
     yvault::save_tokens(vault.as_ref(), yvault::SIGNIN, &tokens).unwrap();
+    // Entries no configured profile points to: a rename that moved them but
+    // did not commit.
+    for n in ["gone/signin", "gone/upload/aa"] {
+        vault.write(n, &Secret::new("kept")).unwrap();
+    }
     let g = FakeGoogle::new();
     auth::logout_with(
         &ctx,
@@ -1097,7 +1103,10 @@ fn forget_leaves_a_sign_in_no_profile_has_adopted() {
     // those: the earlier sign-in is still there to adopt.
     assert!(!vault.contains(SIGNIN).unwrap());
     assert!(vault.read(yvault::CLIENT_SECRET).unwrap().is_none());
-    assert!(vault.contains(yvault::SIGNIN).unwrap());
+    assert_eq!(
+        vault.names().unwrap(),
+        ["gone/signin", "gone/upload/aa", yvault::SIGNIN]
+    );
 }
 
 /// A sign-in whose profile another command changes while the browser is
@@ -1105,9 +1114,7 @@ fn forget_leaves_a_sign_in_no_profile_has_adopted() {
 fn sign_in_while(change: fn(&mut youtube::config::Config)) -> (CliError, Ctx, Vec<String>) {
     let dir = temp_dir();
     let (mut ctx, vault) = ctx(&dir);
-    let store = pk_cli_config::ConfigStore::new("youtube")
-        .with_override(Some(dir.join("config.json")))
-        .with_lock_dir(&dir);
+    let store = store(&dir);
     let browser = answering_browser();
     ctx.open = Box::new(move |url| {
         youtube::config::update(&store, |c| {
@@ -1128,7 +1135,6 @@ fn sign_in_while(change: fn(&mut youtube::config::Config)) -> (CliError, Ctx, Ve
 
 #[test]
 fn a_sign_in_does_not_undo_what_changed_while_the_browser_was_open() {
-    use pk_cli_config::profile::ProfileName;
     let home = || ProfileName::parse("home").unwrap();
     let work = || ProfileName::parse(TEST_PROFILE).unwrap();
 
@@ -1151,4 +1157,192 @@ fn a_sign_in_does_not_undo_what_changed_while_the_browser_was_open() {
     let cfg = ctx.config().unwrap();
     assert!(cfg.client_id.unwrap().starts_with("001-"));
     assert!(ctx.channel().is_err());
+}
+
+fn profile(name: &str) -> ProfileName {
+    ProfileName::parse(name).unwrap()
+}
+
+#[test]
+fn a_refused_second_sign_in_puts_the_first_one_back() {
+    let dir = temp_dir();
+    let (mut ctx, vault) = signed_in(&dir);
+    let first = vault.read(SIGNIN).unwrap().unwrap().expose().to_string();
+    let first = first.replace("test-access", "first-access");
+    vault.write(SIGNIN, &Secret::new(first.clone())).unwrap();
+    let args = || LoginArgs {
+        login_hint: None,
+        no_browser: false,
+        timeout: 1,
+    };
+    let recorded = ctx.channel().unwrap();
+    let (other, browser) = (store(&dir), answering_browser());
+    ctx.open = Box::new(move |url| {
+        youtube::config::update(&other, |c| {
+            c.client_id = Some("001-test.apps.googleusercontent.com".into());
+            Ok(())
+        })
+        .unwrap();
+        browser(url)
+    });
+    auth::login_with(&ctx, &args(), &FakeGoogle::new()).unwrap_err();
+    assert_eq!(vault.read(SIGNIN).unwrap().unwrap().expose(), first);
+    assert_eq!(ctx.channel().unwrap(), recorded);
+
+    // With none before it, the refused one is removed.
+    vault.delete(SIGNIN).unwrap();
+    ctx.update_config(|c| {
+        c.client_id = Some(CLIENT_ID.into());
+        Ok(())
+    })
+    .unwrap();
+    auth::login_with(&ctx, &args(), &FakeGoogle::new()).unwrap_err();
+    assert!(!vault.contains(SIGNIN).unwrap());
+}
+
+#[test]
+fn a_logout_keeps_what_another_command_stored_meanwhile() {
+    let forget = || LogoutArgs {
+        keep_grant: false,
+        forget: true,
+    };
+    // Another OAuth client, stored during the revocation: its id and its
+    // secret stay.
+    let dir = temp_dir();
+    let (ctx, vault) = signed_in(&dir);
+    let other = store(&dir);
+    let t = Meanwhile {
+        google: FakeGoogle::new(),
+        during: |_: &_| {
+            vault
+                .write(yvault::CLIENT_SECRET, &Secret::new("new-secret"))
+                .unwrap();
+            youtube::config::update(&other, |c| {
+                c.client_id = Some("001-test.apps.googleusercontent.com".into());
+                Ok(())
+            })
+            .unwrap();
+        },
+    };
+    let copy = dir.join("config.json.pre-profiles");
+    std::fs::write(&copy, "{}").unwrap();
+    auth::logout_with(&ctx, &forget(), &t).unwrap();
+    assert!(
+        !copy.exists(),
+        "--forget takes the earlier config's copy too"
+    );
+    let cfg = ctx.config().unwrap();
+    assert!(cfg.client_id.unwrap().starts_with("001-"));
+    assert!(vault.contains(yvault::CLIENT_SECRET).unwrap());
+    assert!(!vault.contains(SIGNIN).unwrap() && ctx.channel().is_err());
+
+    // A sign-in stored right after the delete: its channel stays.
+    let dir = temp_dir();
+    let (mut ctx, vault) = signed_in(&dir);
+    ctx.vault = std::sync::Arc::new(SignedInAgain {
+        inner: vault.clone(),
+        entry: SIGNIN,
+    });
+    auth::logout_with(&ctx, &forget(), &FakeGoogle::new()).unwrap();
+    assert!(vault.contains(SIGNIN).unwrap());
+    assert_eq!(ctx.channel().unwrap().id, CHANNEL);
+    // The client was not replaced, so `--forget` took it.
+    assert!(ctx.config().unwrap().client_id.is_none());
+
+    // The profile removed meanwhile: refused, and not brought back.
+    let dir = temp_dir();
+    let (ctx, _vault) = signed_in(&dir);
+    let other = store(&dir);
+    let t = Meanwhile {
+        google: FakeGoogle::new(),
+        during: |_: &_| {
+            youtube::config::update(&other, |c| Ok(c.profiles.remove(&profile("work")))).unwrap();
+        },
+    };
+    let e = auth::logout_with(&ctx, &forget(), &t).unwrap_err();
+    assert_eq!(e.exit_code(), 1);
+    assert!(ctx.config().unwrap().profiles.is_empty());
+}
+
+#[test]
+fn an_upload_does_not_recreate_a_renamed_profiles_ledger() {
+    // Renamed as the upload session opens: `committed` says whether the
+    // config already has the new name or only the entries have moved.
+    for committed in [false, true] {
+        let dir = temp_dir();
+        let (ctx, vault) = signed_in(&dir);
+        let file = video_file(&dir, "clip.mp4", 600_000);
+        let other = store(&dir);
+        let t = Meanwhile {
+            google: FakeGoogle::new(),
+            during: |r: &pk_cli_core::transport::HttpRequest| {
+                if r.method == "POST" {
+                    vault.rename_profile("work", "own").unwrap();
+                    if committed {
+                        youtube::config::update(&other, |c| {
+                            c.profiles.rename(&profile("work"), &profile("own"))
+                        })
+                        .unwrap();
+                    }
+                }
+            },
+        };
+        let e = posts::create_doc(&ctx, &create_args(&file), &t).unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        assert_eq!(t.google.count("PUT", "/upload/youtube/v3/videos"), 0);
+        assert!(uploaded(&t.google).is_empty());
+        assert_eq!(
+            vault.names().unwrap(),
+            [yvault::CLIENT_SECRET, "own/signin"],
+            "committed: {committed}"
+        );
+    }
+
+    // Renamed once bytes are going: the finished record follows the open one.
+    let dir = temp_dir();
+    let (ctx, vault) = signed_in(&dir);
+    let file = video_file(&dir, "clip.mp4", 600_000);
+    let other = store(&dir);
+    let renamed = std::cell::Cell::new(false);
+    let t = Meanwhile {
+        google: FakeGoogle::new(),
+        during: |r: &pk_cli_core::transport::HttpRequest| {
+            if r.method == "PUT" && !renamed.replace(true) {
+                vault.rename_profile("work", "own").unwrap();
+                youtube::config::update(&other, |c| {
+                    c.profiles.rename(&profile("work"), &profile("own"))
+                })
+                .unwrap();
+            }
+        },
+    };
+    posts::create_doc(&ctx, &create_args(&file), &t).unwrap();
+    assert_eq!(uploaded(&t.google).len(), 1);
+    let sha = ledger::sha256_file(&file).unwrap();
+    let entry = ledger::load(vault.as_ref(), "own/upload/", &sha)
+        .unwrap()
+        .unwrap();
+    assert!(entry.video_id.is_some() && entry.session.is_none());
+    assert!(ledger::load(vault.as_ref(), UPLOADS_PREFIX, &sha)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn printed_commands_name_the_profile_and_remove_a_damaged_record() {
+    let dir = temp_dir();
+    let (ctx, vault) = signed_in(&dir);
+    let file = video_file(&dir, "clip.mp4", 1000);
+    let sha = ledger::sha256_file(&file).unwrap();
+    vault
+        .write(&format!("{UPLOADS_PREFIX}{sha}"), &Secret::new("{nope"))
+        .unwrap();
+    let e = posts::create_doc(&ctx, &create_args(&file), &FakeGoogle::new()).unwrap_err();
+    let shown = e.to_json().to_string();
+    assert!(
+        shown.contains(&format!("youtube --profile work posts forget {sha}")),
+        "{shown}"
+    );
+    posts::forget(&ctx, &sha, false, true).unwrap();
+    assert!(!vault.contains(&format!("{UPLOADS_PREFIX}{sha}")).unwrap());
 }

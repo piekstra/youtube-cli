@@ -69,9 +69,16 @@ impl ProfileUse {
         }
     }
 
+    /// `command` as this profile runs it (`youtube --profile work posts
+    /// list`). Every command the CLI prints for the person to run goes
+    /// through this, since one without `--profile` exits 2.
+    pub fn command(&self, command: &str) -> String {
+        format!("{BIN} --profile {} {command}", self.name)
+    }
+
     /// The sign-in command for this profile, for remedies.
     pub fn login(&self) -> String {
-        format!("{BIN} --profile {} auth login", self.name)
+        self.command("auth login")
     }
 }
 
@@ -182,22 +189,29 @@ impl Ctx {
         &self,
         change: impl FnOnce(&mut Config, &ProfileUse) -> Result<R, CliError>,
     ) -> Result<R, CliError> {
-        let prof = self.profile()?;
         self.update_config(|cfg| {
-            if !cfg.profiles.contains(&prof.name)
-                || ProfileUse::of(&cfg.profiles, prof.name.clone()) != *prof
-            {
-                return Err(CliError::Other(format!(
-                    "profile `{}` was removed or renamed while this command ran; the config is \
-                     left as it is",
-                    prof.name
-                ))
-                .with_remedy(format!(
-                    "`{BIN} profiles list` names the profiles; run the command again with one"
-                )));
-            }
+            let prof = self.unchanged(cfg)?;
             change(cfg, prof)
         })
+    }
+
+    /// This command's profile, when `cfg`, read again, still holds it as it
+    /// was: there, and with the same sign-in.
+    pub fn unchanged(&self, cfg: &Config) -> Result<&ProfileUse, CliError> {
+        let prof = self.profile()?;
+        if !cfg.profiles.contains(&prof.name)
+            || ProfileUse::of(&cfg.profiles, prof.name.clone()) != *prof
+        {
+            return Err(CliError::Other(format!(
+                "profile `{}` was removed or renamed while this command ran; the config is \
+                     left as it is",
+                prof.name
+            ))
+            .with_remedy(format!(
+                "`{BIN} profiles list` names the profiles; run the command again with one"
+            )));
+        }
+        Ok(prof)
     }
 
     pub fn note(&self, msg: impl AsRef<str>) {
@@ -269,7 +283,7 @@ impl Ctx {
             client,
             cfg.api_base().to_string(),
             cfg.upload_base().to_string(),
-            prof.signin.clone(),
+            prof.clone(),
             tokens,
         );
         s.sleep = self.sleep;

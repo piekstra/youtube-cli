@@ -39,7 +39,7 @@ pub struct Config {
     /// made for kids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_for_kids: Option<bool>,
-    /// The category `posts create` files a video under (`youtube categories`
+    /// The category `posts create` files a video under (`categories`
     /// lists them). Unset: YouTube's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_id: Option<String>,
@@ -205,7 +205,9 @@ impl Config {
             "category_id" => {
                 if !value.chars().all(|c| c.is_ascii_digit()) || value.len() > 4 {
                     return Err(CliError::Usage(
-                        "a category id is a number (`youtube categories` lists them)".into(),
+                        "a category id is a number (`youtube --profile <NAME> categories` \
+                         lists them)"
+                            .into(),
                     ));
                 }
                 self.category_id = Some(value.into());
@@ -317,13 +319,37 @@ pub fn update<R>(
     })
 }
 
+/// [`update`] for a change that removes what the copy is for: the adopted
+/// profile, or the OAuth client (`auth logout --forget`). The copy names the
+/// channel and the client, so it goes too rather than outlive them. Run again
+/// after a failure, this removes a copy left behind.
+pub fn update_dropping_copy<R>(
+    store: &ConfigStore,
+    change: impl FnOnce(&mut Config) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    let result = store.update(change)?;
+    let copy = pre_profiles_path(store)?;
+    match std::fs::remove_file(&copy) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CliError::Other(format!(
+            "the earlier config's copy could not be removed: {}: {e}",
+            copy.display()
+        ))
+        .with_remedy("delete that file; it names the channel and the OAuth client id")),
+        _ => Ok(result),
+    }
+}
+
+fn pre_profiles_path(store: &ConfigStore) -> Result<std::path::PathBuf, CliError> {
+    let mut name = store.path()?.into_os_string();
+    name.push(format!(".{PRE_PROFILES_SUFFIX}"));
+    Ok(name.into())
+}
+
 /// Copy the config file, not yet written, to `config.json.pre-profiles`
 /// unless that is there already.
 fn keep_pre_profiles(store: &ConfigStore) -> Result<(), CliError> {
     let path = store.path()?;
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{PRE_PROFILES_SUFFIX}"));
-    let copy = std::path::PathBuf::from(name);
+    let copy = pre_profiles_path(store)?;
     if copy.exists() {
         return Ok(());
     }
@@ -490,6 +516,21 @@ mod tests {
         }
         let kept: Config = serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
         assert_eq!(kept.channel.unwrap().id, "earlier");
+        // Gone with the client or the profile it would go back to, and a
+        // change that drops the channel then makes none.
+        update_dropping_copy(&store, |_| Ok(())).unwrap();
+        assert!(!copy.exists());
+        update(&store, |c| {
+            c.channel = Some(channel("earlier"));
+            Ok(())
+        })
+        .unwrap();
+        update_dropping_copy(&store, |c| {
+            c.channel = None;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!copy.exists());
     }
 
     #[test]

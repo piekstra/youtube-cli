@@ -27,7 +27,11 @@ shared by every profile.
 
   `adopt` finds the sign-in by its vault file without reading the Keychain,
   so it raises no dialog, and nothing is moved: the sign-in, its upload
-  ledger and its recorded channel stay as they were.
+  ledger and its recorded channel stay as they were. Adopt it before adding
+  profiles: a profile added instead has a ledger of its own, so it would not
+  refuse a video posted before. `profiles add` says so while a sign-in or
+  ledger from before profiles is not adopted. A ledger left by an `auth
+  logout` before the upgrade can be adopted too.
 - New: `profiles list|add|rename|remove|adopt` (`profile-list/v1`,
   `profile-change/v1`), from cli-common. A profile added since keeps its
   sign-in and upload ledger in the vault under its name, and its channel in
@@ -42,11 +46,20 @@ shared by every profile.
   other: every change is a locked read-modify-write of the file as it is
   then (`ConfigStore::update`). The lock is an empty `.lock` file in
   `~/.config/youtube/`. A command that waits 10 seconds for it exits 5,
-  having changed nothing; run it again. A copy of youtube older than 0.2.0
+  with the config unchanged; run it again. A copy of youtube older than 0.2.0
   takes no lock, so do not keep one running beside this one.
 - `auth login` and `auth logout` exit 1 and leave the config as it is when
   their profile was removed or renamed while they ran. `auth login` does so
-  too when the OAuth client was changed meanwhile.
+  too when the OAuth client was changed meanwhile. A refused `auth login`
+  puts back the sign-in it had replaced, so a profile never acts as one
+  channel while its record names another.
+- `posts create` stops, with nothing sent, when its profile was renamed,
+  removed or signed out before the upload is recorded. A rename while the
+  file is going up takes the record along.
+- `posts forget` removes a ledger entry that does not read; its document
+  then has no `title`. Such an entry's error has the reason
+  `ledger_entry_unreadable`.
+- Commands named in messages, remedies and help carry `--profile`.
 - cli-common v0.46.0 to v0.50.0.
 
 ### Rolling back to 0.1.x
@@ -56,7 +69,9 @@ the adopted profile's first `auth login`, `auth logout` or `profiles
 remove`, 0.1.x still works as before. That first write moves the channel
 from the config's top level into the profile (or removes it), and first
 copies the config as it was to `config.json.pre-profiles` beside it,
-once. To go back, install 0.1.x and restore that copy over
+once. `auth logout --forget`, and `profiles remove` of that profile, delete
+the copy instead, since it names the channel and the OAuth client id; after
+either, going back means signing in again. Otherwise, to go back, install 0.1.x and restore that copy over
 `config.json`. Without the copy, 0.1.x finds the sign-in but no channel,
 and asks for `auth login` again. 0.1.x does not know `profiles`: its
 next write to the config drops them, and the sign-ins of profiles added

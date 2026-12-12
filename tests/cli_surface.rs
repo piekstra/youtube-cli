@@ -356,7 +356,7 @@ fn bad_arguments_stop_before_anything_is_read() {
         );
         // Stopped by the argument, not by a missing profile.
         assert!(
-            !String::from_utf8_lossy(&out.stdout).contains("--profile <NAME>"),
+            !String::from_utf8_lossy(&out.stdout).contains("needs `--profile <NAME>`"),
             "{args:?}"
         );
         // Ours carry the JSON error document; clap's own (a missing or
@@ -744,4 +744,52 @@ fn adopt_names_the_earlier_sign_in_without_reading_the_keychain() {
     )
     .unwrap();
     assert_eq!(cfg["profiles"]["home"]["legacy_credential"], "signin");
+}
+
+#[test]
+fn no_message_or_help_names_an_account_command_without_profile() {
+    fn files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for f in std::fs::read_dir(dir).unwrap() {
+            let p = f.unwrap().path();
+            if p.is_dir() {
+                files(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    let mut sources = Vec::new();
+    files(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut sources,
+    );
+    assert!(sources.len() > 10);
+    for p in sources {
+        // One run of text: a message wraps with a backslash, help with `///`.
+        let text: String = std::fs::read_to_string(&p)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//!"))
+            .map(|l| l.trim().trim_start_matches("///").trim_end_matches('\\'))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        for bin in ["youtube ", "{BIN} "] {
+            for cmd in [
+                "auth login",
+                "auth status",
+                "auth logout",
+                "auth key",
+                "channel",
+                "accounts",
+                "posts",
+                "comments",
+                "categories",
+                "api",
+            ] {
+                let bare = format!("`{bin}{cmd}");
+                assert!(!text.contains(&bare), "{}: {bare}", p.display());
+            }
+        }
+    }
 }

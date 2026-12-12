@@ -15,7 +15,7 @@ required `--profile` with the `profiles` command since v0.48.0).
 | `src/main.rs` | Dispatch, `info`, exit codes. |
 | `src/cli.rs` | The clap tree. |
 | `src/commands/profiles.rs` | `profiles list\|add\|rename\|remove\|adopt` over cli-common's command: where a profile's entries are, and the sign-in kept before profiles (the vault entry `signin`, which `adopt` names). |
-| `src/commands/*.rs` | One module per command group. `mod.rs` holds `Ctx`, with the `Account` (`--profile`) every account command requires first: config, the vault, the refresh lock, the browser opener, the wait between tries, the piece size. Each command builds its document in a `*_doc` function and prints it separately, so the tests read the document. |
+| `src/commands/*.rs` | One module per command group. `mod.rs` holds `Ctx`, with the `ProfileUse` (`--profile`) every account command requires first; `Ctx` also holds the config, the vault, the refresh lock, the browser opener, the wait between tries, the piece size. Each command builds its document in a `*_doc` function and prints it separately, so the tests read the document. |
 | `src/google.rs` | Google's endpoints, the two scopes, quota constants, addresses. |
 | `src/config.rs` | The client id, the channel, defaults for new posts, and endpoint overrides (tests; only Google's https hosts or this machine). |
 | `src/vault.rs` | The vault behind a trait (memory in tests) and its entry names. |
@@ -61,9 +61,22 @@ locked read-modify-write), never a load and a `save`. Google, the vault and
 prompts come first, outside the lock; the change then checks again what they
 relied on (`Ctx::update_profile`: the profile is still there under its
 name). The first change that drops the top-level `channel` copies the file
-to `config.json.pre-profiles` first, once, the way back to 0.1. The lock is
+to `config.json.pre-profiles` first, once, the way back to 0.1;
+`update_dropping_copy` (`auth logout --forget`, `profiles remove` of the
+adopted profile) deletes that copy instead. Exit 5 also means the config
+lock stayed held for 10 seconds. The lock is
 under `HOME`, so a test sets `HOME`, or `with_lock_dir`, to its own
 directory.
+
+A vault move runs in `RefreshLock::hold`; `forget` is for deletes, since it
+runs its closure twice when a renewal holds the lock. `posts create` writes
+its ledger entry under the refresh and config locks, after checking the
+profile is still there (`record_open`), so a rename never leaves one under
+the old name.
+
+A command the CLI prints carries the profile: `ProfileUse::command`, or
+`--profile <NAME>` where no profile is known.
+`tests/cli_surface.rs` scans the sources for one that does not.
 
 ## Keychain
 

@@ -51,6 +51,8 @@ pub trait Vault: Send + Sync {
     /// Whether an entry's file exists. Reads no key, so it raises no
     /// Keychain dialog.
     fn contains(&self, name: &str) -> Result<bool, CliError>;
+    /// How many entries there are, by their files: reads no key.
+    fn count(&self) -> Result<usize, CliError>;
     /// Move every `<from>/…` entry to `<to>/…`.
     fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError>;
     /// Remove every `<name>/…` entry.
@@ -74,6 +76,22 @@ impl Vault for pk_cli_auth::vault::Vault {
     }
     fn contains(&self, name: &str) -> Result<bool, CliError> {
         pk_cli_auth::vault::Vault::contains(self, name)
+    }
+    fn count(&self) -> Result<usize, CliError> {
+        let failed =
+            |e: std::io::Error| CliError::Other(format!("listing {}: {e}", self.dir().display()));
+        let files = match std::fs::read_dir(self.dir()) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(failed(e)),
+        };
+        let mut n = 0;
+        for f in files {
+            if f.map_err(failed)?.path().extension() == Some("pkv".as_ref()) {
+                n += 1;
+            }
+        }
+        Ok(n)
     }
     fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError> {
         pk_cli_auth::vault::Vault::rename_profile(self, from, to)
@@ -144,6 +162,9 @@ impl Vault for MemoryVault {
     }
     fn contains(&self, name: &str) -> Result<bool, CliError> {
         Ok(self.items().contains_key(name))
+    }
+    fn count(&self) -> Result<usize, CliError> {
+        Ok(self.len())
     }
     fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError> {
         let (from, to) = (format!("{from}/"), format!("{to}/"));
