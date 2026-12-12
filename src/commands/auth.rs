@@ -331,68 +331,9 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
 }
 
 pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(), CliError> {
-    let prof = ctx.profile()?;
-    let cfg = ctx.config()?;
-    let stored = ctx.vault.contains(&prof.signin)?;
-    let mut revoked = false;
-    let mut revoke_error = None;
-    if stored && !a.keep_grant {
-        if let Some(tokens) = vault::load_tokens(ctx.vault.as_ref(), &prof.signin)? {
-            let token = tokens
-                .refresh_token
-                .clone()
-                .unwrap_or(tokens.access_token.clone());
-            match revoke(t, cfg.revoke_url(), &token) {
-                Ok(r) => revoked = r,
-                Err(e) => revoke_error = Some(e),
-            }
-        }
-    }
-    let removed = ctx.lock.forget(|| ctx.vault.delete(&prof.signin))?;
-    if a.forget {
-        // The key is read here, if at all, so a Keychain dialog does not wait
-        // while the locks below are held. `client_kept` looks again.
-        client_kept(ctx)?;
-    }
-    let change = |now: &mut Config| {
-        let prof = ctx.unchanged(now)?;
-        // A sign-in finished meanwhile keeps the channel it recorded.
-        // `contains` looks for a file; it reads no key.
-        if !ctx.vault.contains(&prof.signin)? {
-            now.set_channel_of(&prof.name, None)?;
-        }
-        // So does a client stored meanwhile, with its secret, and one another
-        // sign-in needs.
-        if !a.forget || now.client_id != cfg.client_id {
-            return Ok((false, None));
-        }
-        let kept = client_kept(ctx)?;
-        if kept.is_some() {
-            return Ok((false, kept));
-        }
-        now.client_id = None;
-        Ok((ctx.vault.delete(vault::CLIENT_SECRET)?, None))
-    };
-    let (client_removed, client_kept) = if a.forget {
-        // Under the refresh lock no rename moves a sign-in while the entries
-        // are listed. A sign-in stored after that meets the config without
-        // its client, refuses and takes itself back (`undo_signin`).
-        ctx.lock
-            .hold(|| crate::config::update_dropping_copy(&ctx.store, change))?
-    } else {
-        ctx.update_config(change)?
-    };
-    let key_removed = a.forget && ctx.vault.clear_if_empty()?;
-    let mut v = json!({
-        "profile": prof.name.as_str(),
-        "removed": removed,
-        "revoked": revoked,
-        "client_removed": client_removed,
-        "vault_key_removed": key_removed,
-    });
-    if let Some(e) = &revoke_error {
-        v["revoke_error"] = json!(e.message());
-    }
+    let v = logout_doc(ctx, a, t)?;
+    let said = |k: &str| v[k].as_str().map(str::to_string);
+    let (client_kept, revoke_error) = (said("client_kept"), said("revoke_error"));
     output::emit(ctx.json(), "auth-logout", v, |v| {
         println!(
             "{}{}{}{}",
@@ -423,12 +364,89 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
     }
     if let Some(e) = revoke_error {
         eprintln!(
-            "warning: revoking at Google failed ({}); remove youtube's access at {}",
-            e.message(),
+            "warning: revoking at Google failed ({e}); remove youtube's access at {}",
             google::PERMISSIONS_URL
         );
     }
     Ok(())
+}
+
+/// Sign out, and the `auth-logout` document that says what went.
+pub fn logout_doc<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<Value, CliError> {
+    let prof = ctx.profile()?;
+    let cfg = ctx.config()?;
+    let stored = ctx.vault.contains(&prof.signin)?;
+    let mut revoked = false;
+    let mut revoke_error = None;
+    if stored && !a.keep_grant {
+        if let Some(tokens) = vault::load_tokens(ctx.vault.as_ref(), &prof.signin)? {
+            let token = tokens
+                .refresh_token
+                .clone()
+                .unwrap_or(tokens.access_token.clone());
+            match revoke(t, cfg.revoke_url(), &token) {
+                Ok(r) => revoked = r,
+                Err(e) => revoke_error = Some(e),
+            }
+        }
+    }
+    let removed = ctx.lock.forget(|| ctx.vault.delete(&prof.signin))?;
+    if a.forget {
+        // The key is read here, if at all, so a Keychain dialog does not wait
+        // while the locks below are held. `client_kept` looks again.
+        client_kept(ctx)?;
+    }
+    let change = |now: &mut Config| {
+        let prof = ctx.unchanged(now)?;
+        // A sign-in finished meanwhile keeps the channel it recorded.
+        // `contains` looks for a file; it reads no key.
+        if !ctx.vault.contains(&prof.signin)? {
+            now.set_channel_of(&prof.name, None)?;
+        }
+        if !a.forget {
+            return Ok((false, (false, None)));
+        }
+        // The earlier config's copy goes with the adopted profile's sign-in
+        // or with the client, and stays when neither does.
+        let adopted = now.profiles.legacy_credential(&prof.name).is_some();
+        // A client stored meanwhile stays, with its secret, and so does one
+        // another sign-in needs.
+        if now.client_id.is_some() && now.client_id != cfg.client_id {
+            let why = "another command stored a different client while this one ran";
+            return Ok((adopted, (false, Some(why.to_string()))));
+        }
+        if let Some(why) = client_kept(ctx)? {
+            let stored = now.client_id.is_some() || ctx.vault.contains(vault::CLIENT_SECRET)?;
+            return Ok((adopted, (false, stored.then_some(why))));
+        }
+        let had_id = now.client_id.take().is_some();
+        let had_secret = ctx.vault.delete(vault::CLIENT_SECRET)?;
+        Ok((true, (had_id || had_secret, None)))
+    };
+    let (client_removed, client_kept) = if a.forget {
+        // Under the refresh lock no rename moves a sign-in while the entries
+        // are listed. A sign-in stored after that meets the config without
+        // its client, refuses and takes itself back (`undo_signin`).
+        ctx.lock
+            .hold(|| crate::config::update_dropping_copy(&ctx.store, change))?
+    } else {
+        ctx.update_config(change)?.1
+    };
+    let key_removed = a.forget && ctx.vault.clear_if_empty()?;
+    let mut v = json!({
+        "profile": prof.name.as_str(),
+        "removed": removed,
+        "revoked": revoked,
+        "client_removed": client_removed,
+        "vault_key_removed": key_removed,
+    });
+    if let Some(e) = &revoke_error {
+        v["revoke_error"] = json!(e.message());
+    }
+    if let Some(why) = client_kept {
+        v["client_kept"] = json!(why);
+    }
+    Ok(v)
 }
 
 /// Why `--forget` leaves the shared OAuth client, or `None` when nothing

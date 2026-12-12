@@ -319,15 +319,20 @@ pub fn update<R>(
     })
 }
 
-/// [`update`] for a change that removes what the copy is for: the adopted
-/// profile, or the OAuth client (`auth logout --forget`). The copy names the
-/// channel and the client, so it goes too rather than outlive them. Run again
-/// after a failure, this removes a copy left behind.
+/// [`update`] for a change that may remove what the copy is for: the adopted
+/// profile's sign-in, or the OAuth client. The copy names the channel and the
+/// client, so it goes too rather than outlive them. `change` answers whether
+/// it did, beside its own result; a change that did not leaves the copy, the
+/// way back to 0.1. Run again after a failure, this removes a copy left
+/// behind.
 pub fn update_dropping_copy<R>(
     store: &ConfigStore,
-    change: impl FnOnce(&mut Config) -> Result<R, CliError>,
+    change: impl FnOnce(&mut Config) -> Result<(bool, R), CliError>,
 ) -> Result<R, CliError> {
-    let result = store.update(change)?;
+    let (drop_copy, result) = store.update(change)?;
+    if !drop_copy {
+        return Ok(result);
+    }
     let copy = pre_profiles_path(store)?;
     match std::fs::remove_file(&copy) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CliError::Other(format!(
@@ -518,7 +523,9 @@ mod tests {
         assert_eq!(kept.channel.unwrap().id, "earlier");
         // Gone with the client or the profile it would go back to, and a
         // change that drops the channel then makes none.
-        update_dropping_copy(&store, |_| Ok(())).unwrap();
+        update_dropping_copy(&store, |_| Ok((false, ()))).unwrap();
+        assert!(copy.exists());
+        update_dropping_copy(&store, |_| Ok((true, ()))).unwrap();
         assert!(!copy.exists());
         update(&store, |c| {
             c.channel = Some(channel("earlier"));
@@ -527,7 +534,7 @@ mod tests {
         .unwrap();
         update_dropping_copy(&store, |c| {
             c.channel = None;
-            Ok(())
+            Ok((true, ()))
         })
         .unwrap();
         assert!(!copy.exists());

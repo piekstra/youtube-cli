@@ -39,8 +39,9 @@ adding a profile asks the Keychain for nothing new. An install from before
 profiles had one sign-in; `youtube profiles adopt <NAME>` names it, leaving
 it where it is (no Keychain dialog, no new sign-in). Adopt it before adding
 profiles: its upload ledger is what stops a video posted before from being
-posted again, and a new profile does not use it. `profiles add` says so
-while nothing has adopted it.
+posted again, and a new profile does not use it. `profiles add` says so while an
+earlier sign-in is unadopted. If only an upload ledger is left, it says so
+only before the first profile is added, so adopt first.
 
 ## Commands
 
@@ -272,8 +273,9 @@ with reason `quota_exceeded`, and is not retried. A rate limit is retried.
   logout` of the adopted profile copies the settings as they were to
   `config.json.pre-profiles`, beside `config.json`: the OAuth client's id,
   the channel's id, title and uploads playlist, the granted scopes and the
-  defaults for new posts, and no secret. `auth logout --forget`, and `profiles
-  remove` of that profile, delete it. You can also remove access at
+  defaults for new posts, and no secret. `auth logout --forget` of that profile, or
+  one that removes the OAuth client, deletes it, and so does `profiles
+  remove` of that profile. You can also remove access at
   myaccount.google.com/connections.
 - Use of the YouTube API is subject to the
   [YouTube Terms of Service](https://www.youtube.com/t/terms), the

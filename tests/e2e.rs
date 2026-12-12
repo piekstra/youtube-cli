@@ -21,7 +21,7 @@ use youtube::cli::{
     ChannelSetArgs, CommentsListArgs, CreateArgs, ListArgs, LoginArgs, LogoutArgs, ReplyArgs,
     StatusArgs,
 };
-use youtube::commands::{auth, channel, comments, posts, Ctx, Opener};
+use youtube::commands::{auth, channel, comments, posts, Ctx, Opener, ProfileUse};
 use youtube::ledger;
 use youtube::vault::{self as yvault, Vault};
 
@@ -1182,6 +1182,59 @@ fn forget_takes_the_client_and_the_key_only_when_nothing_needs_them() {
     assert!(client && key);
 }
 
+#[test]
+fn forget_takes_the_earlier_configs_copy_only_with_what_it_names() {
+    let args = |forget| LogoutArgs {
+        keep_grant: true,
+        forget,
+    };
+    let dir = temp_dir();
+    let (mut ctx, vault) = signed_in(&dir);
+    let tokens = yvault::load_tokens(vault.as_ref(), SIGNIN)
+        .unwrap()
+        .unwrap();
+    yvault::save_tokens(vault.as_ref(), yvault::SIGNIN, &tokens).unwrap();
+    ctx.update_config(|c| {
+        c.profiles
+            .adopt_legacy(ProfileName::parse("old").unwrap(), yvault::SIGNIN)
+    })
+    .unwrap();
+    let copy = dir.join("config.json.pre-profiles");
+    std::fs::write(&copy, "{}").unwrap();
+    let g = FakeGoogle::new();
+
+    // `work`: the adopted profile stays signed in, and needs the client.
+    let doc = auth::logout_doc(&ctx, &args(true), &g).unwrap();
+    assert_eq!(doc["removed"], true);
+    assert_eq!(doc["client_removed"], false);
+    let why = doc["client_kept"].as_str().unwrap();
+    assert!(why.contains("other sign-ins need it"), "{why}");
+    assert!(copy.exists());
+
+    // The adopted profile itself, with the client still needed by `work`.
+    yvault::save_tokens(vault.as_ref(), SIGNIN, &tokens).unwrap();
+    let cfg = ctx.config().unwrap();
+    let old = ProfileName::parse("old").unwrap();
+    ctx.profile = Some(ProfileUse::of(&cfg.profiles, old));
+    let doc = auth::logout_doc(&ctx, &args(false), &g).unwrap();
+    assert!(doc.get("client_kept").is_none(), "not asked to forget");
+    assert!(copy.exists());
+    let doc = auth::logout_doc(&ctx, &args(true), &g).unwrap();
+    assert!(doc["client_kept"].as_str().is_some());
+    assert!(!copy.exists());
+
+    // The last sign-in: the client goes, and a copy with it.
+    std::fs::write(&copy, "{}").unwrap();
+    let cfg = ctx.config().unwrap();
+    let work = ProfileName::parse(TEST_PROFILE).unwrap();
+    ctx.profile = Some(ProfileUse::of(&cfg.profiles, work));
+    let doc = auth::logout_doc(&ctx, &args(true), &g).unwrap();
+    assert_eq!(doc["client_removed"], true);
+    assert_eq!(doc["vault_key_removed"], true);
+    assert!(doc.get("client_kept").is_none());
+    assert!(!copy.exists());
+}
+
 /// A sign-in whose profile another command changes while the browser is
 /// open, with the profile and the entries the vault held once it stopped.
 fn sign_in_while(change: fn(&mut youtube::config::Config)) -> (CliError, Ctx, Vec<String>) {
@@ -1299,11 +1352,13 @@ fn a_logout_keeps_what_another_command_stored_meanwhile() {
     };
     let copy = dir.join("config.json.pre-profiles");
     std::fs::write(&copy, "{}").unwrap();
-    auth::logout_with(&ctx, &forget(), &t).unwrap();
-    assert!(
-        !copy.exists(),
-        "--forget takes the earlier config's copy too"
-    );
+    let doc = auth::logout_doc(&ctx, &forget(), &t).unwrap();
+    assert_eq!(doc["client_removed"], false);
+    assert!(doc["client_kept"]
+        .as_str()
+        .unwrap()
+        .contains("different client"));
+    assert!(copy.exists(), "neither the client nor its profile went");
     let cfg = ctx.config().unwrap();
     assert!(cfg.client_id.unwrap().starts_with("001-"));
     assert!(vault.contains(yvault::CLIENT_SECRET).unwrap());

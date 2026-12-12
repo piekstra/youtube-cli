@@ -224,6 +224,27 @@ impl Vault for MemoryVault {
 mod tests {
     use super::*;
 
+    /// `count` goes by how cli-common's vault lays out its files, which is
+    /// its own business: this fails if that changes.
+    #[test]
+    fn count_sees_every_entry_the_real_vault_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = pk_cli_auth::vault::MemoryKeys::new();
+        let sealed = pk_cli_auth::vault::Vault::new(keys, dir.path().join("vault"));
+        let v: &dyn Vault = &sealed;
+        assert_eq!(v.count().unwrap(), 0);
+        let names = [CLIENT_SECRET, SIGNIN, "upload/aa", "work/upload/bb"];
+        for (i, n) in names.iter().enumerate() {
+            v.write(n, &Secret::new("synthetic")).unwrap();
+            assert_eq!(v.count().unwrap(), i + 1, "{n}");
+        }
+        // Written again is the same entry, and one deleted is gone.
+        v.write(SIGNIN, &Secret::new("synthetic again")).unwrap();
+        assert_eq!(v.count().unwrap(), v.names().unwrap().len());
+        v.delete(SIGNIN).unwrap();
+        assert_eq!(v.count().unwrap(), names.len() - 1);
+    }
+
     #[test]
     fn tokens_round_trip_and_a_bad_entry_is_an_error() {
         let v = MemoryVault::default();

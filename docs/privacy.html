@@ -86,8 +86,10 @@ requirements.</p>
 <ul>
   <li><code>youtube --profile &lt;NAME&gt; auth logout</code> revokes the sign-in at Google and
     deletes it from your computer. <code>youtube --profile &lt;NAME&gt; auth logout --forget</code>
-    also deletes the copy of the earlier settings, the OAuth client when no
-    other sign-in is stored, and the store's key when the store is then empty.
+    also deletes the OAuth client when no other sign-in is stored, and the
+    store's key when the store is then empty. It deletes the copy of the
+    earlier settings when it deletes the client, or when the profile is the one
+    that adopted the sign-in of an older version.
     It keeps the upload record.</li>
   <li><code>youtube profiles remove &lt;NAME&gt;</code> deletes a profile with
     its sign-in, its upload record and its channel from your computer, without

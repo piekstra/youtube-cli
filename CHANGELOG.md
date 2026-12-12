@@ -29,8 +29,9 @@ shared by every profile.
   so it raises no dialog, and nothing is moved: the sign-in, its upload
   ledger and its recorded channel stay as they were. Adopt it before adding
   profiles: a profile added instead has a ledger of its own, so it would not
-  refuse a video posted before. `profiles add` says so while a sign-in or
-  ledger from before profiles is not adopted. A ledger left by an `auth
+  refuse a video posted before. `profiles add` says so while an
+  earlier sign-in is unadopted. If only an upload ledger is left, it says so
+  only before the first profile is added, so adopt first. A ledger left by an `auth
   logout` before the upgrade can be adopted too.
 - New: `profiles list|add|rename|remove|adopt` (`profile-list/v1`,
   `profile-change/v1`), from cli-common. A profile added since keeps its
@@ -60,7 +61,8 @@ shared by every profile.
   then has no `title`. Such an entry's error has the reason
   `ledger_entry_unreadable`.
 - `auth logout --forget` removes the shared OAuth client only when no other
-  sign-in is stored, and says which ones keep it. It used to remove it
+  sign-in is stored, and says why it is kept
+  (`client_kept` in its document). It used to remove it
   always, which would leave every other profile unable to renew. Once the
   vault is empty it also removes the vault's Keychain key
   (`vault_key_removed` in its document). The upload ledger stays, and keeps
@@ -76,9 +78,11 @@ the adopted profile's first `auth login`, `auth logout` or `profiles
 remove`, 0.1.x still works as before. That first write moves the channel
 from the config's top level into the profile (or removes it), and first
 copies the config as it was to `config.json.pre-profiles` beside it,
-once. `auth logout --forget`, and `profiles remove` of that profile, delete
-the copy instead, since it names the channel and the OAuth client id; after
-either, going back means signing in again. Otherwise, to go back, install 0.1.x and restore that copy over
+once. `auth logout --forget` of that profile, or one that removes the OAuth
+client, and `profiles remove` of that profile delete the copy instead, since
+it names the channel and the OAuth client id; after any of these, going back
+means signing in again. `--forget` of another profile that leaves the client
+leaves the copy. Otherwise, to go back, install 0.1.x and restore that copy over
 `config.json`. Without the copy, 0.1.x finds the sign-in but no channel,
 and asks for `auth login` again. 0.1.x does not know `profiles`: its
 next write to the config drops them, and the sign-ins of profiles added

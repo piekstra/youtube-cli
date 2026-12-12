@@ -62,8 +62,9 @@ prompts come first, outside the lock; the change then checks again what they
 relied on (`Ctx::update_profile`: the profile is still there under its
 name). The first change that drops the top-level `channel` copies the file
 to `config.json.pre-profiles` first, once, the way back to 0.1;
-`update_dropping_copy` (`auth logout --forget`, `profiles remove` of the
-adopted profile) deletes that copy instead. Exit 5 also means the config
+`update_dropping_copy` deletes that copy instead when its change says so
+(`auth logout --forget` of the adopted profile or that removed the client,
+`profiles remove` of the adopted profile). Exit 5 also means the config
 lock stayed held for 10 seconds. The lock is
 under `HOME`, so a test sets `HOME`, or `with_lock_dir`, to its own
 directory.

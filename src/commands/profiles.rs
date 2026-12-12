@@ -78,6 +78,9 @@ impl Host<'_> {
         let what = match self.earlier()? {
             Earlier::SignIn => "a sign-in and its upload ledger",
             Earlier::Ledger => "an upload ledger",
+            // `Unknown`: an entry's file does not say whose it is, so a
+            // ledger beside a profile's may be that profile's own, and a
+            // note must not read the Keychain to find out.
             Earlier::None | Earlier::Unknown => return Ok(None),
         };
         Ok(Some(format!(
@@ -157,7 +160,7 @@ impl ProfileHost for Host<'_> {
             }
             crate::config::update_dropping_copy(self.store, |cfg| {
                 cfg.channel = None;
-                Ok(())
+                Ok((true, ()))
             })?;
         }
         Ok(())
