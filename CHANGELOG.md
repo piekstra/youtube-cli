@@ -73,17 +73,19 @@ shared by every profile.
 
 ### Rolling back to 0.1.x
 
-`adopt` changes nothing 0.1.x reads, so until
-the adopted profile's first `auth login`, `auth logout` or `profiles
-remove`, 0.1.x still works as before. That first write moves the channel
-from the config's top level into the profile (or removes it), and first
-copies the config as it was to `config.json.pre-profiles` beside it,
-once. `auth logout --forget` of that profile, or one that removes the OAuth
-client, and `profiles remove` of that profile delete the copy instead, since
-it names the channel and the OAuth client id; after any of these, going back
-means signing in again. `--forget` of another profile that leaves the client
-leaves the copy. Otherwise, to go back, install 0.1.x and restore that copy over
-`config.json`. Without the copy, 0.1.x finds the sign-in but no channel,
-and asks for `auth login` again. 0.1.x does not know `profiles`: its
-next write to the config drops them, and the sign-ins of profiles added
-since stay in the vault, unreachable from 0.1.x.
+The first change to a config that 0.1.x wrote copies that file, as it was,
+to `config.json.pre-profiles` beside it. After going back to 0.1.x and
+upgrading again, the first change replaces the copy, so it always holds what
+0.1.x wrote last. `adopt` changes nothing 0.1.x reads, so until the adopted
+profile's first `auth login`, `auth logout` or `profiles remove`, which
+moves the channel from the config's top level into the profile or removes
+it, 0.1.x still works as before. `auth logout --forget` of that profile, or
+one that removes the OAuth client, and `profiles remove` of that profile
+delete the copy, since it names the channel and the OAuth client id; after
+any of these, going back means signing in again. `--forget` of another
+profile that leaves the client leaves the copy. Otherwise, to go back,
+install 0.1.x and restore that copy over `config.json`. Without the copy,
+0.1.x finds the sign-in but no channel, and asks for `auth login` again.
+0.1.x does not know `profiles`: its next write to the config drops them, and
+the sign-ins of profiles added since stay in the vault, unreachable from
+0.1.x.

@@ -704,12 +704,18 @@ fn adopt_names_the_earlier_sign_in_without_reading_the_keychain() {
         .assert()
         .code(2);
     plant_vault_entry(&h, "signin");
+    // A config as 0.1 wrote it: `adopt` is the first write over it.
+    let config = h.join("config").join("youtube").join("config.json");
+    let earlier = r#"{"time_zone": "Asia/Tokyo"}"#;
+    std::fs::write(&config, earlier).unwrap();
     let out = yt_in(&h)
         .args(["profiles", "adopt", "work", "--json"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(json_of(&out.stdout)["action"], "adopted");
+    let copy = config.with_file_name("config.json.pre-profiles");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), earlier);
     assert_eq!(profile_names(&h), ["work"]);
     let cfg: Value = serde_json::from_slice(
         &std::fs::read(h.join("config").join("youtube").join("config.json")).unwrap(),

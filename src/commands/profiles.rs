@@ -12,7 +12,7 @@
 //! next `auth login`. Nothing is moved, so no Keychain dialog appears.
 
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_config::profile::command::{update_in, Change, ProfileHost, ProfilesCommand};
+use pk_cli_config::profile::command::{Change, ProfileHost, ProfilesCommand};
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs};
@@ -121,9 +121,9 @@ impl ProfileHost for Host<'_> {
     }
 
     /// The profiles are in the config file every other command writes, so a
-    /// change to them is the store's locked one.
+    /// change to them is its locked one, which keeps 0.1's file first.
     fn update(&self, change: Change<'_>) -> Result<(), CliError> {
-        update_in(self.store, |cfg: &mut Config| &mut cfg.profiles, change)
+        crate::config::update(self.store, |cfg| change(&mut cfg.profiles))
     }
 
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {

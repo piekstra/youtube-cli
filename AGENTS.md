@@ -60,9 +60,10 @@ Every config write goes through `config::update` (`ConfigStore::update`, a
 locked read-modify-write), never a load and a `save`. Google, the vault and
 prompts come first, outside the lock; the change then checks again what they
 relied on (`Ctx::update_profile`: the profile is still there under its
-name). The first change that drops the top-level `channel` copies the file
-to `config.json.pre-profiles` first, once, the way back to 0.1;
-`update_dropping_copy` deletes that copy instead when its change says so
+name). A change to a file 0.1 wrote (no `profiles` key, which this version writes
+even when empty) first copies it to `config.json.pre-profiles`, replacing an
+earlier copy: the way back to 0.1, never a file this version wrote.
+`update_dropping_copy` deletes that copy when its change says so
 (`auth logout --forget` of the adopted profile or that removed the client,
 `profiles remove` of the adopted profile). Exit 5 also means the config
 lock stayed held for 10 seconds. The lock is

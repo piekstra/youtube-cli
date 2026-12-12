@@ -269,14 +269,14 @@ with reason `quota_exceeded`, and is not retried. A rate limit is retried.
   Keychain key once the vault is empty. It keeps the profile's upload
   ledger, and the key with it. `profiles remove <NAME>` removes a profile's
   sign-in and ledger from this machine without revoking the grant.
-- On an install from before profiles, the first `auth login` or `auth
-  logout` of the adopted profile copies the settings as they were to
-  `config.json.pre-profiles`, beside `config.json`: the OAuth client's id,
-  the channel's id, title and uploads playlist, the granted scopes and the
-  defaults for new posts, and no secret. `auth logout --forget` of that profile, or
-  one that removes the OAuth client, deletes it, and so does `profiles
-  remove` of that profile. You can also remove access at
-  myaccount.google.com/connections.
+- On an install from before profiles, the first command that changes the
+  settings copies them as they were to `config.json.pre-profiles`, beside
+  `config.json`. After a return to 0.1.x and another upgrade it replaces that
+  copy. It holds the OAuth client's id, the channel's id, title and uploads
+  playlist, the granted scopes and the defaults for new posts, and no secret.
+  `auth logout --forget` of the adopted profile, or one that removes the OAuth
+  client, deletes it, and so does `profiles remove` of the adopted profile.
+- You can also remove access at myaccount.google.com/connections.
 - Use of the YouTube API is subject to the
   [YouTube Terms of Service](https://www.youtube.com/t/terms), the
   [YouTube API Services Terms of Service](https://developers.google.com/youtube/terms/api-services-terms-of-service)

@@ -19,7 +19,11 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
         }
         ConfigCmd::Show => {
             let cfg = ctx.config()?;
-            let doc = to_json(&cfg)?;
+            let mut doc = to_json(&cfg)?;
+            if cfg.profiles.is_empty() {
+                // Kept in the file as this version's mark; nothing to show.
+                doc.as_object_mut().map(|o| o.remove("profiles"));
+            }
             output::emit(ctx.json(), "config", doc, |v| output::kv(v, 0));
         }
         ConfigCmd::Set { key, value } => {
