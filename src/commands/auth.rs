@@ -180,13 +180,16 @@ fn status(ctx: &Ctx, a: &StatusArgs) -> Result<(), CliError> {
 }
 
 pub fn status_with<T: Transport>(ctx: &Ctx, a: &StatusArgs, t: &T) -> Result<(), CliError> {
-    let account = ctx.account()?;
+    let profile = ctx.account()?;
     let cfg = ctx.config()?;
-    let channel = cfg.channel_of(&account.name)?;
+    let channel = cfg.channel_of(&profile.name)?;
+    // The text line names the channel from its record; the document's
+    // `account` member carries the same id for auth-status/v1.
+    let channel_id = channel.as_ref().map(|c| c.id.clone());
     let mut v = json!({
         "required": true,
         "method": "browser-session",
-        "profile": account.name.as_str(),
+        "profile": profile.name.as_str(),
         "authenticated": channel.is_some(),
         "account": channel.as_ref().map(|c| c.id.clone()),
         "username": channel.as_ref().map(|c| c.title.clone()),
@@ -213,14 +216,14 @@ pub fn status_with<T: Transport>(ctx: &Ctx, a: &StatusArgs, t: &T) -> Result<(),
         }
     }
     strip_nulls(&mut v);
-    let login = account.login();
+    let login = profile.login();
     output::emit(ctx.json(), "auth-status", v, |v| {
         let who = v["username"].as_str().unwrap_or("-");
         let profile = v["profile"].as_str().unwrap_or("-");
         if v["authenticated"] == true {
             println!(
                 "Profile {profile}: signed in as channel {who} ({})",
-                v["account"].as_str().unwrap_or("-")
+                channel_id.as_deref().unwrap_or("-")
             );
         } else if let Some(m) = v["error"]["message"].as_str() {
             println!("Profile {profile}: not usable: {m}");
@@ -368,7 +371,7 @@ fn set_client(ctx: &Ctx, a: &SetClientArgs) -> Result<(), CliError> {
     if let Some(s) = &secret {
         ctx.vault.write(vault::CLIENT_SECRET, s)?;
     }
-    ctx.store.save(&cfg)?;
+    crate::config::save(&ctx.store, &cfg)?;
     output::emit(
         ctx.json(),
         "auth-set-client",

@@ -25,7 +25,7 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
         ConfigCmd::Set { key, value } => {
             let mut cfg = ctx.config()?;
             cfg.set(key, value)?;
-            ctx.store.save(&cfg)?;
+            crate::config::save(&ctx.store, &cfg)?;
             output::emit(
                 ctx.json(),
                 "config-set",
@@ -42,7 +42,7 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
         ConfigCmd::Unset { key } => {
             let mut cfg = ctx.config()?;
             cfg.unset(key)?;
-            ctx.store.save(&cfg)?;
+            crate::config::save(&ctx.store, &cfg)?;
             output::emit(ctx.json(), "config-unset", json!({"key": key}), |v| {
                 println!("{} unset", v["key"].as_str().unwrap_or_default())
             });

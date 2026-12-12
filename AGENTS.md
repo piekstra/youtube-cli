@@ -56,6 +56,9 @@ and `<profile>/upload/<sha256>`; its channel is in its config settings. The
 profile that adopted the earlier sign-in keeps `signin`, `upload/…` and the
 config's top-level `channel` where they were. `client/secret`, the OAuth
 client, is shared; the names `client` and `upload` are refused as profiles.
+Every config write goes through `config::save`: the first one that drops the
+top-level `channel` copies the file to `config.json.pre-profiles` first,
+once, the way back to 0.1.
 
 ## Keychain
 

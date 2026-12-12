@@ -166,7 +166,7 @@ impl Ctx {
     pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> Result<(), CliError> {
         let mut cfg = self.config()?;
         change(&mut cfg);
-        self.store.save(&cfg)
+        crate::config::save(&self.store, &cfg)
     }
 
     pub fn note(&self, msg: impl AsRef<str>) {
@@ -218,7 +218,7 @@ impl Ctx {
         let account = self.account()?;
         let mut cfg = self.config()?;
         cfg.set_channel_of(&account.name, channel)?;
-        self.store.save(&cfg)
+        crate::config::save(&self.store, &cfg)
     }
 
     /// A session over `t`, the profile's tokens read from the vault.

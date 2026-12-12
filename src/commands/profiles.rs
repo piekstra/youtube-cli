@@ -60,7 +60,7 @@ impl ProfileHost for Host<'_> {
     fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
         let mut cfg = self.config()?;
         cfg.profiles = profiles.clone();
-        self.store.save(&cfg)
+        crate::config::save(self.store, &cfg)
     }
 
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
@@ -94,7 +94,7 @@ impl ProfileHost for Host<'_> {
             }
             let mut cfg = self.config()?;
             if cfg.channel.take().is_some() {
-                self.store.save(&cfg)?;
+                crate::config::save(self.store, &cfg)?;
             }
         }
         Ok(())
@@ -246,6 +246,10 @@ mod tests {
             .unwrap();
         assert!(!has(&f.vault, vault::SIGNIN) && !has(&f.vault, "upload/bb"));
         assert!(f.store.load::<Config>().unwrap().channel.is_none());
+        // The file as it was is kept, the way back to youtube 0.1.
+        let mut copy = f.store.path().unwrap().into_os_string();
+        copy.push(".pre-profiles");
+        assert!(std::path::Path::new(&copy).exists());
         // Another profile's sign-in and the shared client stay.
         assert!(has(&f.vault, "work/signin") && has(&f.vault, vault::CLIENT_SECRET));
     }

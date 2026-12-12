@@ -287,6 +287,35 @@ impl Config {
     }
 }
 
+/// The copy of the config kept before the first write that drops the
+/// top-level `channel` (the channel of the sign-in kept before profiles):
+/// `config.json.pre-profiles`.
+pub const PRE_PROFILES_SUFFIX: &str = "pre-profiles";
+
+/// Save `cfg`. When this write drops the top-level `channel` youtube kept
+/// before profiles (it moves into the adopted profile's settings, or goes
+/// with it), the file as it was is copied to `config.json.pre-profiles`
+/// first, once: youtube 0.1 reads only that key, so the copy is the way back
+/// to it.
+pub fn save(store: &pk_cli_config::ConfigStore, cfg: &Config) -> Result<(), CliError> {
+    let path = store.path()?;
+    if cfg.channel.is_none() && path.exists() {
+        let on_disk: Config = store.load()?;
+        if on_disk.channel.is_some() {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".{PRE_PROFILES_SUFFIX}"));
+            let copy = std::path::PathBuf::from(name);
+            if !copy.exists() {
+                // `copy` keeps the file's owner-only mode.
+                std::fs::copy(&path, &copy).map_err(|e| {
+                    CliError::Other(format!("keeping a copy at {}: {e}", copy.display()))
+                })?;
+            }
+        }
+    }
+    store.save(cfg)
+}
+
 /// Google's hosts an override may name.
 pub const GOOGLE_HOSTS: &[&str] = &[
     "accounts.google.com",
@@ -406,6 +435,37 @@ mod tests {
         assert_eq!(c.profiles.legacy_credential(&name("work")), Some("signin"));
         c.set_channel_of(&name("work"), None).unwrap();
         assert_eq!(c.channel_of(&name("work")).unwrap(), None);
+    }
+
+    #[test]
+    fn dropping_the_earlier_channel_keeps_a_copy_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = pk_cli_config::ConfigStore::new("youtube").with_override(Some(path.clone()));
+        let copy = dir.path().join("config.json.pre-profiles");
+        let mut c = Config {
+            channel: Some(channel("earlier")),
+            ..Config::default()
+        };
+        save(&store, &c).unwrap();
+        assert!(!copy.exists());
+        let name = ProfileName::parse("work").unwrap();
+        c.profiles.adopt_legacy(name.clone(), "signin").unwrap();
+        save(&store, &c).unwrap();
+        assert!(!copy.exists(), "adopting keeps the channel where it is");
+        c.set_channel_of(&name, Some(channel("w"))).unwrap();
+        save(&store, &c).unwrap();
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
+        assert_eq!(kept["channel"]["id"], "earlier");
+        // Not taken again, and not overwritten.
+        c.channel = Some(channel("again"));
+        save(&store, &c).unwrap();
+        c.channel = None;
+        save(&store, &c).unwrap();
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
+        assert_eq!(kept["channel"]["id"], "earlier");
     }
 
     #[test]
