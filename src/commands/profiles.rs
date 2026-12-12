@@ -546,17 +546,17 @@ mod tests {
 
     #[test]
     fn add_says_so_when_nothing_has_adopted_the_earlier_sign_in_or_ledger() {
-        let secret = vault::CLIENT_SECRET;
+        let client = vault::CLIENT_SECRET;
         for (entries, what) in [
-            (&[secret, vault::SIGNIN, "upload/aa"][..], "a sign-in"),
-            (&[secret, "upload/aa"][..], "an upload ledger"),
+            (&[client, vault::SIGNIN, "upload/aa"][..], "a sign-in"),
+            (&[client, "upload/aa"][..], "an upload ledger"),
         ] {
             let notes = notes_on_add(entries, false);
-            assert_eq!(notes.len(), 1, "{entries:?}");
+            assert_eq!(notes.len(), 1, "{what}");
             assert!(notes[0].contains(what) && notes[0].contains("youtube profiles adopt"));
         }
-        assert!(notes_on_add(&[secret], false).is_empty());
-        assert!(notes_on_add(&[secret, vault::SIGNIN, "upload/aa"], true).is_empty());
+        assert!(notes_on_add(&[client], false).is_empty());
+        assert!(notes_on_add(&[client, vault::SIGNIN, "upload/aa"], true).is_empty());
     }
 
     #[test]
