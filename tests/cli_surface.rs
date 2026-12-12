@@ -657,6 +657,15 @@ fn profiles_list_add_rename_remove() {
         .assert()
         .success();
     assert_eq!(profile_names(&h), ["home", "work"]);
+    // The config's lock is under this run's HOME, never the real one.
+    let locks = std::fs::read_dir(h.join(".config").join("youtube"))
+        .unwrap()
+        .filter(|f| {
+            let name = f.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(".lock")
+        })
+        .count();
+    assert_eq!(locks, 1);
     // A name taken, malformed, or kept for youtube's own entries.
     for name in ["work", "Work", "client", "upload"] {
         yt_in(&h).args(["profiles", "add", name]).assert().code(2);

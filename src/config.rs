@@ -12,6 +12,8 @@
 //! reads it until its next `auth login` moves it into its settings.
 
 use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_config::ConfigStore;
+use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
 
@@ -292,28 +294,43 @@ impl Config {
 /// `config.json.pre-profiles`.
 pub const PRE_PROFILES_SUFFIX: &str = "pre-profiles";
 
-/// Save `cfg`. When this write drops the top-level `channel` youtube kept
-/// before profiles (it moves into the adopted profile's settings, or goes
-/// with it), the file as it was is copied to `config.json.pre-profiles`
-/// first, once: youtube 0.1 reads only that key, so the copy is the way back
-/// to it.
-pub fn save(store: &pk_cli_config::ConfigStore, cfg: &Config) -> Result<(), CliError> {
-    let path = store.path()?;
-    if cfg.channel.is_none() && path.exists() {
-        let on_disk: Config = store.load()?;
-        if on_disk.channel.is_some() {
-            let mut name = path.as_os_str().to_owned();
-            name.push(format!(".{PRE_PROFILES_SUFFIX}"));
-            let copy = std::path::PathBuf::from(name);
-            if !copy.exists() {
-                // `copy` keeps the file's owner-only mode.
-                std::fs::copy(&path, &copy).map_err(|e| {
-                    CliError::Other(format!("keeping a copy at {}: {e}", copy.display()))
-                })?;
-            }
+/// Change the config: the one way youtube writes it. `change` sees the file
+/// as it is now, under the store's lock, so two commands at once both land
+/// (`ConfigStore::update`). Keep it short: Google, the Keychain and a prompt
+/// come before it, and it checks again what they relied on.
+///
+/// When the change drops the top-level `channel` youtube kept before profiles
+/// (it moves into the adopted profile's settings, or goes with it), the file
+/// as it was is copied to `config.json.pre-profiles` first, once: youtube 0.1
+/// reads only that key, so the copy is the way back to it.
+pub fn update<R>(
+    store: &ConfigStore,
+    change: impl FnOnce(&mut Config) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    store.update(|cfg: &mut Config| {
+        let had_channel = cfg.channel.is_some();
+        let result = change(cfg)?;
+        if had_channel && cfg.channel.is_none() {
+            keep_pre_profiles(store)?;
         }
+        Ok(result)
+    })
+}
+
+/// Copy the config file, not yet written, to `config.json.pre-profiles`
+/// unless that is there already.
+fn keep_pre_profiles(store: &ConfigStore) -> Result<(), CliError> {
+    let path = store.path()?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{PRE_PROFILES_SUFFIX}"));
+    let copy = std::path::PathBuf::from(name);
+    if copy.exists() {
+        return Ok(());
     }
-    store.save(cfg)
+    // Owner-only, and whole or absent: a torn copy would be kept for good.
+    std::fs::read(&path)
+        .and_then(|bytes| private_file::write(&copy, &bytes, Replace::Always))
+        .map_err(|e| CliError::Other(format!("keeping a copy at {}: {e}", copy.display())))
 }
 
 /// Google's hosts an override may name.
@@ -441,31 +458,68 @@ mod tests {
     fn dropping_the_earlier_channel_keeps_a_copy_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let store = pk_cli_config::ConfigStore::new("youtube").with_override(Some(path.clone()));
+        let store = ConfigStore::new("youtube")
+            .with_override(Some(path.clone()))
+            .with_lock_dir(dir.path());
         let copy = dir.path().join("config.json.pre-profiles");
-        let mut c = Config {
-            channel: Some(channel("earlier")),
-            ..Config::default()
-        };
-        save(&store, &c).unwrap();
-        assert!(!copy.exists());
         let name = ProfileName::parse("work").unwrap();
-        c.profiles.adopt_legacy(name.clone(), "signin").unwrap();
-        save(&store, &c).unwrap();
+        update(&store, |c| {
+            c.channel = Some(channel("earlier"));
+            Ok(())
+        })
+        .unwrap();
+        update(&store, |c| c.profiles.adopt_legacy(name.clone(), "signin")).unwrap();
         assert!(!copy.exists(), "adopting keeps the channel where it is");
-        c.set_channel_of(&name, Some(channel("w"))).unwrap();
-        save(&store, &c).unwrap();
-        let kept: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
-        assert_eq!(kept["channel"]["id"], "earlier");
+        // A change that fails writes neither the config nor the copy.
+        let refused: Result<(), _> = update(&store, |c| {
+            c.channel = None;
+            Err(CliError::Other("refused".into()))
+        });
+        assert!(refused.is_err() && !copy.exists());
+        assert!(store.load::<Config>().unwrap().channel.is_some());
+        update(&store, |c| c.set_channel_of(&name, Some(channel("w")))).unwrap();
+        let kept: Config = serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
+        assert_eq!(kept.channel.unwrap().id, "earlier");
         // Not taken again, and not overwritten.
-        c.channel = Some(channel("again"));
-        save(&store, &c).unwrap();
-        c.channel = None;
-        save(&store, &c).unwrap();
-        let kept: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
-        assert_eq!(kept["channel"]["id"], "earlier");
+        for again in [Some(channel("again")), None] {
+            update(&store, |c| {
+                c.channel = again;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let kept: Config = serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
+        assert_eq!(kept.channel.unwrap().id, "earlier");
+    }
+
+    #[test]
+    fn changes_made_at_once_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || {
+            ConfigStore::new("youtube")
+                .with_override(Some(dir.path().join("config.json")))
+                .with_lock_dir(dir.path())
+        };
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (store, start) = (store(), &start);
+                scope.spawn(move || {
+                    let name = ProfileName::parse(&format!("p{i}")).unwrap();
+                    start.wait();
+                    update(&store, |c| {
+                        c.profiles.add(name.clone());
+                        c.set_channel_of(&name, Some(channel(&format!("c{i}"))))
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let c: Config = store().load().unwrap();
+        for i in 0..8 {
+            let name = ProfileName::parse(&format!("p{i}")).unwrap();
+            assert_eq!(c.channel_of(&name).unwrap().unwrap().id, format!("c{i}"));
+        }
     }
 
     #[test]

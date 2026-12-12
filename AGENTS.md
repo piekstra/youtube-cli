@@ -4,7 +4,7 @@
 their counts, and reads and answers comments, through the YouTube Data API
 v3. It conforms to piekstra-cli/1 and the `social/v1` profile, on the
 `pk-cli-*` crates from [cli-common](https://github.com/piekstra/cli-common)
-(v0.49.0: byte bodies in the transport for uploads since v0.45.0,
+(v0.50.0: byte bodies in the transport for uploads since v0.45.0,
 `pk-cli-social`, the profile's types and its answered rule, and the
 required `--profile` with the `profiles` command since v0.48.0).
 
@@ -56,9 +56,14 @@ and `<profile>/upload/<sha256>`; its channel is in its config settings. The
 profile that adopted the earlier sign-in keeps `signin`, `upload/…` and the
 config's top-level `channel` where they were. `client/secret`, the OAuth
 client, is shared; the names `client` and `upload` are refused as profiles.
-Every config write goes through `config::save`: the first one that drops the
-top-level `channel` copies the file to `config.json.pre-profiles` first,
-once, the way back to 0.1.
+Every config write goes through `config::update` (`ConfigStore::update`, a
+locked read-modify-write), never a load and a `save`. Google, the vault and
+prompts come first, outside the lock; the change then checks again what they
+relied on (`Ctx::update_profile`: the profile is still there under its
+name). The first change that drops the top-level `channel` copies the file
+to `config.json.pre-profiles` first, once, the way back to 0.1. The lock is
+under `HOME`, so a test sets `HOME`, or `with_lock_dir`, to its own
+directory.
 
 ## Keychain
 

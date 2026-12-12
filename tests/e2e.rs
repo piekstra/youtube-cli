@@ -19,7 +19,7 @@ use youtube::cli::{
     ChannelSetArgs, CommentsListArgs, CreateArgs, ListArgs, LoginArgs, LogoutArgs, ReplyArgs,
     StatusArgs,
 };
-use youtube::commands::{auth, channel, comments, posts};
+use youtube::commands::{auth, channel, comments, posts, Ctx, Opener};
 use youtube::ledger;
 use youtube::vault::{self as yvault, Vault};
 
@@ -88,13 +88,10 @@ fn uploaded(g: &FakeGoogle) -> Vec<Vec<u8>> {
         .collect()
 }
 
-#[test]
-fn sign_in_stores_the_grant_and_the_channel() {
-    let dir = temp_dir();
-    let (mut ctx, vault) = ctx(&dir);
-    // The browser: follow the sign-in address back to the loopback
-    // listener with a code and the state it was given.
-    ctx.open = Box::new(|url: &str| {
+/// The browser: follows the sign-in address back to the loopback listener
+/// with a code and the state it was given.
+fn answering_browser() -> Opener {
+    Box::new(|url: &str| {
         let q: std::collections::BTreeMap<String, String> = url
             .split_once('?')
             .unwrap()
@@ -122,7 +119,14 @@ fn sign_in_stores_the_grant_and_the_channel() {
             let _ = s.read_to_string(&mut out);
         });
         true
-    });
+    })
+}
+
+#[test]
+fn sign_in_stores_the_grant_and_the_channel() {
+    let dir = temp_dir();
+    let (mut ctx, vault) = ctx(&dir);
+    ctx.open = answering_browser();
     let g = FakeGoogle::new();
     let args = LoginArgs {
         login_hint: None,
@@ -1094,4 +1098,57 @@ fn forget_leaves_a_sign_in_no_profile_has_adopted() {
     assert!(!vault.contains(SIGNIN).unwrap());
     assert!(vault.read(yvault::CLIENT_SECRET).unwrap().is_none());
     assert!(vault.contains(yvault::SIGNIN).unwrap());
+}
+
+/// A sign-in whose profile another command changes while the browser is
+/// open, with the profile and the entries the vault held once it stopped.
+fn sign_in_while(change: fn(&mut youtube::config::Config)) -> (CliError, Ctx, Vec<String>) {
+    let dir = temp_dir();
+    let (mut ctx, vault) = ctx(&dir);
+    let store = pk_cli_config::ConfigStore::new("youtube")
+        .with_override(Some(dir.join("config.json")))
+        .with_lock_dir(&dir);
+    let browser = answering_browser();
+    ctx.open = Box::new(move |url| {
+        youtube::config::update(&store, |c| {
+            change(c);
+            Ok(())
+        })
+        .unwrap();
+        browser(url)
+    });
+    let args = LoginArgs {
+        login_hint: None,
+        no_browser: false,
+        timeout: 1,
+    };
+    let e = auth::login_with(&ctx, &args, &FakeGoogle::new()).unwrap_err();
+    (e, ctx, vault.names().unwrap())
+}
+
+#[test]
+fn a_sign_in_does_not_undo_what_changed_while_the_browser_was_open() {
+    use pk_cli_config::profile::ProfileName;
+    let home = || ProfileName::parse("home").unwrap();
+    let work = || ProfileName::parse(TEST_PROFILE).unwrap();
+
+    // Removed meanwhile: not brought back, and no sign-in left behind.
+    let (e, ctx, entries) = sign_in_while(|c| {
+        c.profiles
+            .remove(&ProfileName::parse(TEST_PROFILE).unwrap());
+        c.profiles.add(ProfileName::parse("home").unwrap());
+    });
+    assert_eq!(e.exit_code(), 1);
+    let cfg = ctx.config().unwrap();
+    assert!(!cfg.profiles.contains(&work()) && cfg.profiles.contains(&home()));
+    assert_eq!(entries, [yvault::CLIENT_SECRET]);
+
+    // Another OAuth client meanwhile: it stays, and no channel is recorded
+    // for a sign-in it could not renew.
+    let (e, ctx, _) =
+        sign_in_while(|c| c.client_id = Some("001-test.apps.googleusercontent.com".into()));
+    assert!(e.to_string().contains("OAuth client"));
+    let cfg = ctx.config().unwrap();
+    assert!(cfg.client_id.unwrap().starts_with("001-"));
+    assert!(ctx.channel().is_err());
 }

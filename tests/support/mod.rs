@@ -473,7 +473,9 @@ pub fn temp_dir() -> PathBuf {
 /// in-memory vault, waits that return at once, and 256 KiB pieces.
 pub fn ctx(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
     let vault = Arc::new(MemoryVault::default());
-    let store = ConfigStore::new("youtube").with_override(Some(dir.join("config.json")));
+    let store = ConfigStore::new("youtube")
+        .with_override(Some(dir.join("config.json")))
+        .with_lock_dir(dir);
     let cfg = Config {
         client_id: Some(CLIENT_ID.into()),
         api_base: Some(format!("{BASE}/youtube/v3")),

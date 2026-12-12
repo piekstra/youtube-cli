@@ -38,7 +38,16 @@ shared by every profile.
   is not refused on another.
 - `auth status`, `auth login` and `auth logout` add `profile` to their
   documents. Sign-in remedies name `youtube --profile <NAME> auth login`.
-- cli-common v0.46.0 to v0.49.0.
+- Commands that change the config at the same time no longer undo each
+  other: every change is a locked read-modify-write of the file as it is
+  then (`ConfigStore::update`). The lock is an empty `.lock` file in
+  `~/.config/youtube/`. A command that waits 10 seconds for it exits 5,
+  having changed nothing; run it again. A copy of youtube older than 0.2.0
+  takes no lock, so do not keep one running beside this one.
+- `auth login` and `auth logout` exit 1 and leave the config as it is when
+  their profile was removed or renamed while they ran. `auth login` does so
+  too when the OAuth client was changed meanwhile.
+- cli-common v0.46.0 to v0.50.0.
 
 ### Rolling back to 0.1.x
 

@@ -163,10 +163,41 @@ impl Ctx {
         Ok(cfg)
     }
 
-    pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> Result<(), CliError> {
-        let mut cfg = self.config()?;
-        change(&mut cfg);
-        crate::config::save(&self.store, &cfg)
+    /// Change the config under its lock ([`crate::config::update`]).
+    pub fn update_config<R>(
+        &self,
+        change: impl FnOnce(&mut Config) -> Result<R, CliError>,
+    ) -> Result<R, CliError> {
+        crate::config::update(&self.store, |cfg| {
+            cfg.warn_ignored();
+            change(cfg)
+        })
+    }
+
+    /// Change this command's profile in the config, after work done for it
+    /// at Google or in the vault. Another command may have removed, renamed
+    /// or adopted the profile meanwhile, which would put the change on the
+    /// wrong sign-in: that is refused, and the config is left as it is.
+    pub fn update_profile<R>(
+        &self,
+        change: impl FnOnce(&mut Config, &ProfileUse) -> Result<R, CliError>,
+    ) -> Result<R, CliError> {
+        let prof = self.profile()?;
+        self.update_config(|cfg| {
+            if !cfg.profiles.contains(&prof.name)
+                || ProfileUse::of(&cfg.profiles, prof.name.clone()) != *prof
+            {
+                return Err(CliError::Other(format!(
+                    "profile `{}` was removed or renamed while this command ran; the config is \
+                     left as it is",
+                    prof.name
+                ))
+                .with_remedy(format!(
+                    "`{BIN} profiles list` names the profiles; run the command again with one"
+                )));
+            }
+            change(cfg, prof)
+        })
     }
 
     pub fn note(&self, msg: impl AsRef<str>) {
@@ -215,10 +246,7 @@ impl Ctx {
 
     /// Record (or forget) the profile's channel in the config.
     pub fn set_channel(&self, channel: Option<Channel>) -> Result<(), CliError> {
-        let prof = self.profile()?;
-        let mut cfg = self.config()?;
-        cfg.set_channel_of(&prof.name, channel)?;
-        crate::config::save(&self.store, &cfg)
+        self.update_profile(|cfg, prof| cfg.set_channel_of(&prof.name, channel))
     }
 
     /// A session over `t`, the profile's tokens read from the vault.

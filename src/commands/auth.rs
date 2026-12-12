@@ -9,9 +9,9 @@ use pk_cli_core::{block_on, output, CliError, Reason};
 use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
-use super::{transport, Ctx, BIN};
+use super::{transport, Ctx, ProfileUse, BIN};
 use crate::cli::{AuthCmd, LoginArgs, LogoutArgs, SetClientArgs, StatusArgs};
-use crate::config::Channel;
+use crate::config::{Channel, Config};
 use crate::google;
 use crate::session::{now, Session};
 use crate::vault;
@@ -138,13 +138,38 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
     };
     ctx.lock
         .store_signin(|| vault::save_tokens(ctx.vault.as_ref(), &prof.signin, &tokens))?;
-    let before = cfg.channel_of(&prof.name)?;
-    ctx.set_channel(Some(Channel {
-        id: channel.id.clone(),
-        title: channel.title.clone(),
-        uploads: channel.uploads.clone(),
-        scopes: granted.clone(),
-    }))?;
+    let recorded = ctx.update_profile(|now, prof| {
+        if now.client_id != cfg.client_id {
+            return Err(CliError::Other(
+                "the OAuth client was changed during the sign-in, which only the earlier \
+                 client can renew"
+                    .into(),
+            )
+            .with_remedy(format!("run `{}` again", prof.login())));
+        }
+        let before = now.channel_of(&prof.name)?;
+        now.set_channel_of(
+            &prof.name,
+            Some(Channel {
+                id: channel.id.clone(),
+                title: channel.title.clone(),
+                uploads: channel.uploads.clone(),
+                scopes: granted.clone(),
+            }),
+        )?;
+        Ok(before)
+    });
+    let before = match recorded {
+        Ok(before) => before,
+        Err(e) => {
+            if let Err(left) = drop_unowned_signin(ctx, &prof.signin) {
+                ctx.note(format!(
+                    "note: the new sign-in could not be removed from the vault: {left}"
+                ));
+            }
+            return Err(e);
+        }
+    };
     if let Some(old) = before.filter(|b| b.id != channel.id) {
         ctx.note(format!(
             "note: profile `{}` was signed in as channel {} before; it now acts as {}",
@@ -172,6 +197,20 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
             )
         },
     );
+    Ok(())
+}
+
+/// Remove the sign-in stored at `entry` when no profile keeps its own there:
+/// its profile was removed or renamed during the sign-in, and nothing else
+/// would ever remove it.
+fn drop_unowned_signin(ctx: &Ctx, entry: &str) -> Result<(), CliError> {
+    let profiles = ctx.config()?.profiles;
+    let owned = profiles
+        .names()
+        .any(|n| ProfileUse::of(&profiles, n.clone()).signin == entry);
+    if !owned {
+        ctx.lock.forget(|| ctx.vault.delete(entry))?;
+    }
     Ok(())
 }
 
@@ -282,10 +321,18 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
     if a.forget {
         client_removed = ctx.vault.delete(vault::CLIENT_SECRET)?;
     }
-    ctx.set_channel(None)?;
-    if a.forget {
-        ctx.update_config(|c| c.client_id = None)?;
-    }
+    ctx.update_profile(|now, prof| {
+        // A sign-in finished meanwhile keeps the channel it recorded.
+        // `contains` looks for a file; it reads no key.
+        if !ctx.vault.contains(&prof.signin)? {
+            now.set_channel_of(&prof.name, None)?;
+        }
+        // So does a client stored meanwhile.
+        if a.forget && now.client_id == cfg.client_id {
+            now.client_id = None;
+        }
+        Ok(())
+    })?;
     let mut v = json!({
         "profile": prof.name.as_str(),
         "removed": removed,
@@ -364,19 +411,24 @@ fn set_client(ctx: &Ctx, a: &SetClientArgs) -> Result<(), CliError> {
         };
         (a.client_id.clone(), secret)
     };
-    let mut cfg = ctx.config()?;
+    // Refuse a bad id before the secret is stored.
     if let Some(id) = &id {
-        cfg.set("client_id", id)?;
+        Config::default().set("client_id", id)?;
     }
     if let Some(s) = &secret {
         ctx.vault.write(vault::CLIENT_SECRET, s)?;
     }
-    crate::config::save(&ctx.store, &cfg)?;
+    let client_id = ctx.update_config(|cfg| {
+        if let Some(id) = &id {
+            cfg.set("client_id", id)?;
+        }
+        Ok(cfg.client_id.clone())
+    })?;
     output::emit(
         ctx.json(),
         "auth-set-client",
         json!({
-            "client_id": cfg.client_id,
+            "client_id": client_id,
             "secret_stored": secret.is_some(),
         }),
         |v| {

@@ -12,7 +12,7 @@
 //! next `auth login`. Nothing is moved, so no Keychain dialog appears.
 
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_config::profile::command::{ProfileHost, ProfilesCommand};
+use pk_cli_config::profile::command::{update_in, Change, ProfileHost, ProfilesCommand};
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs};
@@ -58,9 +58,16 @@ impl ProfileHost for Host<'_> {
     }
 
     fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
-        let mut cfg = self.config()?;
-        cfg.profiles = profiles.clone();
-        crate::config::save(self.store, &cfg)
+        self.update(&mut |now| {
+            *now = profiles.clone();
+            Ok(())
+        })
+    }
+
+    /// The profiles are in the config file every other command writes, so a
+    /// change to them is the store's locked one.
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(self.store, |cfg: &mut Config| &mut cfg.profiles, change)
     }
 
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
@@ -92,10 +99,10 @@ impl ProfileHost for Host<'_> {
                     self.vault.delete(&n)?;
                 }
             }
-            let mut cfg = self.config()?;
-            if cfg.channel.take().is_some() {
-                crate::config::save(self.store, &cfg)?;
-            }
+            crate::config::update(self.store, |cfg| {
+                cfg.channel = None;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -152,7 +159,9 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let store = ConfigStore::new(BIN).with_override(Some(dir.path().join("config.json")));
+        let store = ConfigStore::new(BIN)
+            .with_override(Some(dir.path().join("config.json")))
+            .with_lock_dir(dir.path());
         let lock = RefreshLock::at(dir.path().join("refresh.lock"));
         Fixture {
             _dir: dir,
