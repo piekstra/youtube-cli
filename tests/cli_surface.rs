@@ -34,6 +34,26 @@ fn yt() -> Command {
     yt_in(&home())
 }
 
+/// The profile the surface tests sign nothing into.
+const PROFILE: &str = "work";
+
+/// A home with profile `work` configured.
+fn profiled_home() -> PathBuf {
+    let h = home();
+    yt_in(&h)
+        .args(["profiles", "add", PROFILE])
+        .assert()
+        .success();
+    h
+}
+
+/// A run as profile `work`, in `home`.
+fn ytp_in(home: &PathBuf) -> Command {
+    let mut c = yt_in(home);
+    c.args(["--profile", PROFILE]);
+    c
+}
+
 fn json_of(out: &[u8]) -> Value {
     serde_json::from_slice(out).unwrap_or_else(|e| {
         panic!(
@@ -44,7 +64,16 @@ fn json_of(out: &[u8]) -> Value {
 }
 
 fn run(args: &[&str]) -> (i32, Value, String) {
-    let out = yt().args(args).output().unwrap();
+    output_of(yt().args(args))
+}
+
+/// `args` as profile `work`, in a home that has it.
+fn run_as_profile(args: &[&str]) -> (i32, Value, String) {
+    output_of(ytp_in(&profiled_home()).args(args))
+}
+
+fn output_of(c: &mut Command) -> (i32, Value, String) {
+    let out = c.output().unwrap();
     let code = out.status.code().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let v = if out.stdout.is_empty() {
@@ -65,6 +94,12 @@ fn every_help_page_renders() {
         vec!["auth", "logout"],
         vec!["auth", "set-client"],
         vec!["auth", "key"],
+        vec!["profiles"],
+        vec!["profiles", "list"],
+        vec!["profiles", "add"],
+        vec!["profiles", "rename"],
+        vec!["profiles", "remove"],
+        vec!["profiles", "adopt"],
         vec!["channel"],
         vec!["channel", "show"],
         vec!["channel", "set"],
@@ -140,19 +175,20 @@ fn signed_out_reads_are_exit_3_with_the_sign_in_as_remedy() {
         vec!["accounts", "list", "--json"],
         vec!["categories", "--json"],
     ] {
-        let (code, v, _) = run(&args);
+        let (code, v, _) = run_as_profile(&args);
         assert_eq!(code, 3, "{args:?}");
         assert!(
             v["error"]["remedy"]
                 .as_str()
                 .unwrap()
-                .contains("auth login"),
+                .contains("youtube --profile work auth login"),
             "{args:?}"
         );
     }
-    let (code, v, _) = run(&["auth", "status", "--json"]);
+    let (code, v, _) = run_as_profile(&["auth", "status", "--json"]);
     assert_eq!(code, 0);
     assert_eq!(v["schema"], "auth-status/v1");
+    assert_eq!(v["profile"], "work");
     assert_eq!(v["authenticated"], false);
     assert_eq!(v["method"], "browser-session");
     assert_eq!(v["client_configured"], false);
@@ -160,7 +196,7 @@ fn signed_out_reads_are_exit_3_with_the_sign_in_as_remedy() {
 
 #[test]
 fn sign_in_needs_a_client_first() {
-    let (code, v, _) = run(&["auth", "login", "--no-browser", "--json"]);
+    let (code, v, _) = run_as_profile(&["auth", "login", "--no-browser", "--json"]);
     assert_eq!(code, 2);
     assert!(v["error"]["remedy"]
         .as_str()
@@ -178,7 +214,7 @@ fn sign_in_needs_a_client_first() {
 
 #[test]
 fn bad_arguments_stop_before_anything_is_read() {
-    let h = home();
+    let h = profiled_home();
     let clip = h.join("clip.mp4");
     std::fs::write(&clip, vec![0u8; 1000]).unwrap();
     let gif = h.join("clip.gif");
@@ -311,12 +347,17 @@ fn bad_arguments_stop_before_anything_is_read() {
         vec!["config", "set", "nope", "1"],
     ];
     for args in cases {
-        let out = yt_in(&h).args(&args).arg("--json").output().unwrap();
+        let out = ytp_in(&h).args(&args).arg("--json").output().unwrap();
         assert_eq!(
             out.status.code(),
             Some(2),
             "{args:?}: {}",
             String::from_utf8_lossy(&out.stdout)
+        );
+        // Stopped by the argument, not by a missing profile.
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("--profile <NAME>"),
+            "{args:?}"
         );
         // Ours carry the JSON error document; clap's own (a missing or
         // conflicting flag) print usage on stderr, the family's default.
@@ -336,10 +377,10 @@ fn bad_arguments_stop_before_anything_is_read() {
 
 #[test]
 fn a_dry_run_upload_needs_no_sign_in() {
-    let h = home();
+    let h = profiled_home();
     let clip = h.join("clip.mp4");
     std::fs::write(&clip, vec![0u8; 4096]).unwrap();
-    let out = yt_in(&h)
+    let out = ytp_in(&h)
         .args([
             "posts",
             "create",
@@ -374,7 +415,7 @@ fn a_dry_run_upload_needs_no_sign_in() {
 
 #[test]
 fn config_round_trips_and_shows_no_secret() {
-    let h = home();
+    let h = profiled_home();
     yt_in(&h)
         .args([
             "config",
@@ -421,7 +462,7 @@ fn config_round_trips_and_shows_no_secret() {
         ])
         .assert()
         .success();
-    let out = yt_in(&h)
+    let out = ytp_in(&h)
         .args(["auth", "status", "--json"])
         .output()
         .unwrap();
@@ -430,10 +471,10 @@ fn config_round_trips_and_shows_no_secret() {
 
 #[test]
 fn a_write_signed_out_stops_before_the_prompt() {
-    let h = home();
+    let h = profiled_home();
     let clip = h.join("clip.mp4");
     std::fs::write(&clip, vec![0u8; 1000]).unwrap();
-    let out = yt_in(&h)
+    let out = ytp_in(&h)
         .args([
             "posts",
             "create",
@@ -447,7 +488,7 @@ fn a_write_signed_out_stops_before_the_prompt() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
-    let out = yt_in(&h)
+    let out = ytp_in(&h)
         .args([
             "comments",
             "reply",
@@ -459,9 +500,239 @@ fn a_write_signed_out_stops_before_the_prompt() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
-    let out = yt_in(&h)
+    let out = ytp_in(&h)
         .args(["channel", "set", "--description", "x", "--json"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
+}
+
+/// Every command that touches the channel or its sign-in.
+const ACCOUNT_COMMANDS: &[&[&str]] = &[
+    &["auth", "login", "--no-browser"],
+    &["auth", "status"],
+    &["auth", "status", "--check"],
+    &["auth", "logout"],
+    &["auth", "key", "--no-dialog"],
+    &["channel"],
+    &["channel", "set", "--description", "x", "--dry-run"],
+    &["accounts", "list"],
+    &["posts", "list"],
+    &["posts", "get", "vid00000001"],
+    &["posts", "uploads"],
+    &["posts", "forget", "abc", "--dry-run"],
+    &[
+        "posts",
+        "create",
+        "/nonexistent/clip.mp4",
+        "--caption",
+        "x",
+        "--privacy",
+        "public",
+        "--dry-run",
+    ],
+    &["comments", "list", "vid00000001"],
+    &["comments", "unanswered"],
+    &["comments", "reply", "vid00000001", "Ugtestthread0001", "hi"],
+    &["categories"],
+    &["api", "GET", "channels?part=id&mine=true"],
+];
+
+#[test]
+fn an_account_command_without_profile_is_exit_2_listing_the_profiles() {
+    // None configured: the remedy names `profiles add`.
+    for args in ACCOUNT_COMMANDS {
+        let (code, v, _) = run(&[args, &["--json"][..]].concat());
+        assert_eq!(code, 2, "{args:?}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("--profile <NAME>"), "{args:?}: {msg}");
+        assert!(
+            v["error"]["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("youtube profiles add"),
+            "{args:?}"
+        );
+    }
+    // Two configured, none named: both listed, neither picked.
+    let h = profiled_home();
+    yt_in(&h)
+        .args(["profiles", "add", "home"])
+        .assert()
+        .success();
+    for args in ACCOUNT_COMMANDS {
+        let out = yt_in(&h).args(*args).arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let msg = json_of(&out.stdout)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("home, work"), "{args:?}: {msg}");
+    }
+    // A lone profile is not picked either.
+    let h = profiled_home();
+    let out = yt_in(&h)
+        .args(["posts", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    // An unknown one is refused.
+    let out = yt_in(&h)
+        .args(["--profile", "nope", "posts", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn commands_that_touch_no_account_need_no_profile() {
+    let h = home();
+    for args in [
+        vec!["info"],
+        vec!["quota", "--json"],
+        vec!["completions", "zsh"],
+        vec!["config", "path", "--json"],
+        vec!["config", "show", "--json"],
+        vec!["config", "set", "time_zone", "Asia/Tokyo"],
+        vec!["config", "unset", "time_zone"],
+        vec![
+            "auth",
+            "set-client",
+            "--client-id",
+            "000-test.apps.googleusercontent.com",
+        ],
+        vec!["profiles", "list", "--json"],
+    ] {
+        yt_in(&h).args(&args).assert().success();
+    }
+    yt_in(&h).arg("--version").assert().success();
+}
+
+/// Put a file where the vault keeps the entry `name`, as the CLI did for
+/// its one sign-in before profiles. Only its presence is read.
+fn plant_vault_entry(home: &std::path::Path, name: &str) {
+    use sha2::{Digest, Sha256};
+    let dir = home
+        .join("config")
+        .join("youtube")
+        .join(format!("vault.{HERMETIC}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let digest = Sha256::new()
+        .chain_update(b"pk-cli-vault/1\0")
+        .chain_update(name.as_bytes())
+        .finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(dir.join(format!("{hex}.pkv")), b"not read").unwrap();
+}
+
+fn profile_names(home: &PathBuf) -> Vec<String> {
+    let out = yt_in(home)
+        .args(["profiles", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let v = json_of(&out.stdout);
+    assert_eq!(v["schema"], "profile-list/v1");
+    v["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn profiles_list_add_rename_remove() {
+    let h = home();
+    assert!(profile_names(&h).is_empty());
+    let out = yt_in(&h)
+        .args(["profiles", "add", "work", "--json"])
+        .output()
+        .unwrap();
+    let v = json_of(&out.stdout);
+    assert_eq!(v["schema"], "profile-change/v1");
+    assert_eq!(v["action"], "added");
+    yt_in(&h)
+        .args(["profiles", "add", "home"])
+        .assert()
+        .success();
+    assert_eq!(profile_names(&h), ["home", "work"]);
+    // A name taken, malformed, or kept for youtube's own entries.
+    for name in ["work", "Work", "client", "upload"] {
+        yt_in(&h).args(["profiles", "add", name]).assert().code(2);
+    }
+    yt_in(&h)
+        .args(["profiles", "rename", "home", "own"])
+        .assert()
+        .success();
+    assert_eq!(profile_names(&h), ["own", "work"]);
+    yt_in(&h)
+        .args(["profiles", "rename", "own", "work"])
+        .assert()
+        .code(2);
+    // A removal asks; a script without --force is refused (exit 6).
+    yt_in(&h)
+        .args(["profiles", "remove", "own"])
+        .assert()
+        .code(6);
+    yt_in(&h)
+        .args(["profiles", "remove", "own", "--force"])
+        .assert()
+        .success();
+    assert_eq!(profile_names(&h), ["work"]);
+    yt_in(&h)
+        .args(["profiles", "remove", "own", "--force"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn adopt_names_the_earlier_sign_in_without_reading_the_keychain() {
+    let h = home();
+    // Nothing kept from before profiles: nothing to adopt.
+    yt_in(&h)
+        .args(["profiles", "adopt", "work"])
+        .assert()
+        .code(2);
+    plant_vault_entry(&h, "signin");
+    let out = yt_in(&h)
+        .args(["profiles", "adopt", "work", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(json_of(&out.stdout)["action"], "adopted");
+    assert_eq!(profile_names(&h), ["work"]);
+    let cfg: Value = serde_json::from_slice(
+        &std::fs::read(h.join("config").join("youtube").join("config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg["profiles"]["work"]["legacy_credential"], "signin");
+    // Again: unchanged. Under another name: refused, it has an owner.
+    let out = yt_in(&h)
+        .args(["profiles", "adopt", "work", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_of(&out.stdout)["action"], "unchanged");
+    yt_in(&h)
+        .args(["profiles", "adopt", "home"])
+        .assert()
+        .code(2);
+    // The adopted profile's earlier channel (none recorded here) reads as
+    // signed out, naming its own sign-in command.
+    let (code, v, _) = output_of(ytp_in(&h).args(["posts", "list", "--json"]));
+    assert_eq!(code, 3);
+    assert!(v["error"]["remedy"]
+        .as_str()
+        .unwrap()
+        .contains("youtube --profile work auth login"));
+    // A rename keeps it pointing at the same entry.
+    yt_in(&h)
+        .args(["profiles", "rename", "work", "home"])
+        .assert()
+        .success();
+    let cfg: Value = serde_json::from_slice(
+        &std::fs::read(h.join("config").join("youtube").join("config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg["profiles"]["home"]["legacy_credential"], "signin");
 }

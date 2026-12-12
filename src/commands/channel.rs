@@ -199,7 +199,10 @@ pub fn set_doc<T: Transport>(
             "the sign-in reads as channel {}, but the config names {}",
             info.id, channel.id
         ))
-        .with_remedy(format!("`{BIN} auth login` as the channel's owner")));
+        .with_remedy(format!(
+            "`{}` as the channel's owner",
+            ctx.account()?.login()
+        )));
     }
     let before = Settings::read(&item);
     let after = change.apply(&before);

@@ -3,9 +3,15 @@
 //! The OAuth client id is configuration, never code: the owner registers a
 //! Desktop OAuth client in their own Google Cloud project (README, "Owner
 //! steps"). Its secret is kept in the vault (`auth set-client`), never here.
-//! The signed-in channel's id, title and uploads playlist are kept here after
-//! `auth login`, so reads need no extra call to find them.
+//! The client and the defaults for new posts serve every profile.
+//!
+//! Each profile (`profiles`, one channel each) keeps its signed-in channel's
+//! id, title and uploads playlist in its settings after `auth login`, so
+//! reads need no extra call to find them. The top-level `channel` is where
+//! the CLI kept it before profiles; the profile that adopted that sign-in
+//! reads it until its next `auth login` moves it into its settings.
 
+use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
 
@@ -17,9 +23,15 @@ pub struct Config {
     /// The Desktop OAuth client id from the owner's Google Cloud project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// The signed-in channel, recorded by `auth login`.
+    /// The channel signed in before profiles existed. Read only for the
+    /// profile that adopted that sign-in (`profiles adopt`); a profile's
+    /// channel is in its settings ([`ProfileSettings`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<Channel>,
+    /// The profiles, one channel each; every account command names one with
+    /// `--profile`.
+    #[serde(default, skip_serializing_if = "Profiles::is_empty")]
+    pub profiles: Profiles,
     /// What `posts create` declares about the audience when neither
     /// `--made-for-kids` nor `--not-made-for-kids` is given. Unset: not
     /// made for kids.
@@ -53,6 +65,14 @@ pub struct Config {
     pub revoke_url: Option<String>,
 }
 
+/// What a profile keeps in the config.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSettings {
+    /// The channel its sign-in acts as, recorded by `auth login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
+}
+
 /// The channel a sign-in acts as. No token, no email.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
@@ -66,6 +86,34 @@ pub struct Channel {
 }
 
 impl Config {
+    /// The channel `name` acts as: its settings' channel, else, for the
+    /// profile that adopted the earlier sign-in, the top-level one.
+    pub fn channel_of(&self, name: &ProfileName) -> Result<Option<Channel>, CliError> {
+        let settings: ProfileSettings = self.profiles.settings(name)?;
+        Ok(settings.channel.or_else(|| {
+            self.profiles
+                .legacy_credential(name)
+                .and_then(|_| self.channel.clone())
+        }))
+    }
+
+    /// Record (or, with `None`, forget) the channel `name` acts as. For the
+    /// adopted profile this also drops the top-level channel, so its
+    /// settings are where it is kept from then on.
+    pub fn set_channel_of(
+        &mut self,
+        name: &ProfileName,
+        channel: Option<Channel>,
+    ) -> Result<(), CliError> {
+        let mut settings: ProfileSettings = self.profiles.settings(name)?;
+        settings.channel = channel;
+        self.profiles.set_settings(name, &settings)?;
+        if self.profiles.legacy_credential(name).is_some() {
+            self.channel = None;
+        }
+        Ok(())
+    }
+
     // An override outside `endpoint_allowed` (a config edited by hand) is
     // ignored, and `warn_ignored` says so: the token goes only to Google or
     // to this machine.
@@ -324,6 +372,40 @@ mod tests {
         c.set("api_base", "http://127.0.0.1:9/").unwrap();
         assert_eq!(c.api_base(), "http://127.0.0.1:9");
         assert_eq!(c.set("nope", "x").unwrap_err().exit_code(), 2);
+    }
+
+    fn channel(id: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            title: "Test Channel".into(),
+            uploads: format!("UU{id}"),
+            scopes: vec![],
+        }
+    }
+
+    #[test]
+    fn a_profile_reads_its_own_channel_and_the_adopted_one_the_earlier() {
+        let name = |s: &str| ProfileName::parse(s).unwrap();
+        let mut c = Config {
+            channel: Some(channel("earlier")),
+            ..Config::default()
+        };
+        c.profiles.add(name("home"));
+        c.profiles.adopt_legacy(name("work"), "signin").unwrap();
+        // A profile added since does not see the earlier channel.
+        assert_eq!(c.channel_of(&name("home")).unwrap(), None);
+        assert_eq!(c.channel_of(&name("work")).unwrap().unwrap().id, "earlier");
+        c.set_channel_of(&name("home"), Some(channel("h"))).unwrap();
+        assert_eq!(c.channel_of(&name("home")).unwrap().unwrap().id, "h");
+        assert!(c.channel.is_some());
+        // A sign-in of the adopted profile moves its channel into its
+        // settings, keeping the pointer to its credential.
+        c.set_channel_of(&name("work"), Some(channel("w"))).unwrap();
+        assert!(c.channel.is_none());
+        assert_eq!(c.channel_of(&name("work")).unwrap().unwrap().id, "w");
+        assert_eq!(c.profiles.legacy_credential(&name("work")), Some("signin"));
+        c.set_channel_of(&name("work"), None).unwrap();
+        assert_eq!(c.channel_of(&name("work")).unwrap(), None);
     }
 
     #[test]

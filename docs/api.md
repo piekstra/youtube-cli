@@ -33,6 +33,13 @@ Traps:
   for Desktop clients.
 - **A Brand Account channel** is chosen on Google's page, after the Google
   account. Whether the Personal user type can authorize one is unconfirmed.
+- **One sign-in per profile, one client for all.** Each profile
+  (`--profile <NAME>`) holds its own refresh token, for the channel chosen
+  on Google's page when it signed in; all of them use the one Desktop
+  client, so they share its project's daily quota. A Personal user type lets
+  only its own Google account sign in, so a second channel under another
+  account needs an External app. Signing a profile in again as another
+  channel replaces that profile's channel and says so.
 
 ## Calls
 

@@ -11,7 +11,7 @@ on this repository. Please do not open a public issue.
   logged, written anywhere else, or passed in argv. The client secret
   arrives on stdin (`auth set-client --json-stdin` or `--stdin`).
 - **The refresh token** keeps a sign-in usable until the owner removes the
-  app's access at myaccount.google.com/connections, or `youtube auth logout`
+  app's access at myaccount.google.com/connections, or `youtube --profile <NAME> auth logout`
   revokes it at Google and deletes it.
 - **Tokens go only to Google**, over https. The endpoint overrides
   (`api_base`, `upload_base`, `token_url`, `authorize_url`, `revoke_url`,

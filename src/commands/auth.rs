@@ -42,6 +42,7 @@ fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
 
 /// The sign-in over `t`, so the tests run it against a local stand-in.
 pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), CliError> {
+    let account = ctx.account()?;
     if a.timeout == 0 {
         return Err(CliError::Usage(
             "--timeout must be at least 1 minute".into(),
@@ -94,8 +95,9 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
             "Google gave no refresh token, so the sign-in would last an hour".into(),
         )
         .with_remedy(format!(
-            "remove youtube's access at {} and run `{BIN} auth login` again",
-            google::PERMISSIONS_URL
+            "remove youtube's access at {} and run `{}` again",
+            google::PERMISSIONS_URL,
+            account.login()
         )));
     }
     let granted: Vec<String> = google::granted(tokens.scope.as_deref().unwrap_or_default())
@@ -114,7 +116,8 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
         ))
         .because(Reason::Forbidden)
         .with_remedy(format!(
-            "run `{BIN} auth login` again and tick every box on Google's page"
+            "run `{}` again and tick every box on Google's page",
+            account.login()
         )));
     }
     // The channel the grant acts as. The session's renewal reads the vault,
@@ -127,32 +130,32 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
             ctx.client(&cfg)?,
             cfg.api_base().to_string(),
             cfg.upload_base().to_string(),
+            account.signin.clone(),
             tokens.clone(),
         );
         s.sleep = ctx.sleep;
         youtube::my_channel(&s)?
     };
     ctx.lock
-        .store_signin(|| vault::save_tokens(ctx.vault.as_ref(), &tokens))?;
-    let before = cfg.channel.clone();
-    ctx.update_config(|c| {
-        c.channel = Some(Channel {
-            id: channel.id.clone(),
-            title: channel.title.clone(),
-            uploads: channel.uploads.clone(),
-            scopes: granted.clone(),
-        })
-    })?;
+        .store_signin(|| vault::save_tokens(ctx.vault.as_ref(), &account.signin, &tokens))?;
+    let before = cfg.channel_of(&account.name)?;
+    ctx.set_channel(Some(Channel {
+        id: channel.id.clone(),
+        title: channel.title.clone(),
+        uploads: channel.uploads.clone(),
+        scopes: granted.clone(),
+    }))?;
     if let Some(old) = before.filter(|b| b.id != channel.id) {
         ctx.note(format!(
-            "note: this install was signed in as channel {} before; it now acts as {}",
-            old.id, channel.id
+            "note: profile `{}` was signed in as channel {} before; it now acts as {}",
+            account.name, old.id, channel.id
         ));
     }
     output::emit(
         ctx.json(),
         "auth-login",
         json!({
+            "profile": account.name.as_str(),
             "stored": true,
             "verified": true,
             "channel_id": channel.id,
@@ -177,14 +180,17 @@ fn status(ctx: &Ctx, a: &StatusArgs) -> Result<(), CliError> {
 }
 
 pub fn status_with<T: Transport>(ctx: &Ctx, a: &StatusArgs, t: &T) -> Result<(), CliError> {
+    let account = ctx.account()?;
     let cfg = ctx.config()?;
+    let channel = cfg.channel_of(&account.name)?;
     let mut v = json!({
         "required": true,
         "method": "browser-session",
-        "authenticated": cfg.channel.is_some(),
-        "account": cfg.channel.as_ref().map(|c| c.id.clone()),
-        "username": cfg.channel.as_ref().map(|c| c.title.clone()),
-        "scopes": cfg.channel.as_ref().map(|c| c.scopes.clone()).unwrap_or_default(),
+        "profile": account.name.as_str(),
+        "authenticated": channel.is_some(),
+        "account": channel.as_ref().map(|c| c.id.clone()),
+        "username": channel.as_ref().map(|c| c.title.clone()),
+        "scopes": channel.as_ref().map(|c| c.scopes.clone()).unwrap_or_default(),
         "client_configured": cfg.client_id.is_some(),
     });
     let mut code = 0;
@@ -207,17 +213,19 @@ pub fn status_with<T: Transport>(ctx: &Ctx, a: &StatusArgs, t: &T) -> Result<(),
         }
     }
     strip_nulls(&mut v);
+    let login = account.login();
     output::emit(ctx.json(), "auth-status", v, |v| {
         let who = v["username"].as_str().unwrap_or("-");
+        let profile = v["profile"].as_str().unwrap_or("-");
         if v["authenticated"] == true {
             println!(
-                "Signed in as channel {who} ({})",
+                "Profile {profile}: signed in as channel {who} ({})",
                 v["account"].as_str().unwrap_or("-")
             );
         } else if let Some(m) = v["error"]["message"].as_str() {
-            println!("Not usable: {m}");
+            println!("Profile {profile}: not usable: {m}");
         } else {
-            println!("Not signed in (`{BIN} auth login`)");
+            println!("Profile {profile}: not signed in (`{login}`)");
         }
         if v["client_configured"] != true {
             println!("No OAuth client is configured (README, Owner steps).");
@@ -239,7 +247,7 @@ fn check<T: Transport>(ctx: &Ctx, t: &T) -> Result<Option<String>, CliError> {
             "the stored sign-in acts as channel {}, not {} as the config records",
             got.id, want.id
         ))
-        .with_remedy(format!("`{BIN} auth login`")));
+        .with_remedy(format!("`{}`", ctx.account()?.login())));
     }
     Ok(s.tokens().expires_at_rfc3339())
 }
@@ -249,12 +257,13 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
 }
 
 pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(), CliError> {
+    let account = ctx.account()?;
     let cfg = ctx.config()?;
-    let stored = ctx.vault.names()?.iter().any(|n| n == vault::SIGNIN);
+    let stored = ctx.vault.contains(&account.signin)?;
     let mut revoked = false;
     let mut revoke_error = None;
     if stored && !a.keep_grant {
-        if let Some(tokens) = vault::load_tokens(ctx.vault.as_ref())? {
+        if let Some(tokens) = vault::load_tokens(ctx.vault.as_ref(), &account.signin)? {
             let token = tokens
                 .refresh_token
                 .clone()
@@ -265,18 +274,17 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
             }
         }
     }
-    let removed = ctx.lock.forget(|| ctx.vault.delete(vault::SIGNIN))?;
+    let removed = ctx.lock.forget(|| ctx.vault.delete(&account.signin))?;
     let mut client_removed = false;
     if a.forget {
         client_removed = ctx.vault.delete(vault::CLIENT_SECRET)?;
     }
-    ctx.update_config(|c| {
-        c.channel = None;
-        if a.forget {
-            c.client_id = None;
-        }
-    })?;
+    ctx.set_channel(None)?;
+    if a.forget {
+        ctx.update_config(|c| c.client_id = None)?;
+    }
     let mut v = json!({
+        "profile": account.name.as_str(),
         "removed": removed,
         "revoked": revoked,
         "client_removed": client_removed,

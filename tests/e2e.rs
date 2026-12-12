@@ -131,11 +131,15 @@ fn sign_in_stores_the_grant_and_the_channel() {
     };
     auth::login_with(&ctx, &args, &g).unwrap();
     assert_eq!(g.state.borrow().token_grants, ["authorization_code"]);
-    let tokens = yvault::load_tokens(vault.as_ref()).unwrap().unwrap();
+    let tokens = yvault::load_tokens(vault.as_ref(), SIGNIN)
+        .unwrap()
+        .unwrap();
     assert!(tokens.refresh_token.is_some());
-    let cfg = ctx.config().unwrap();
-    let ch = cfg.channel.unwrap();
+    let ch = ctx.channel().unwrap();
     assert_eq!((ch.id.as_str(), ch.uploads.as_str()), (CHANNEL, UPLOADS));
+    // Kept for the profile, not where the CLI kept it before profiles.
+    assert!(ctx.config().unwrap().channel.is_none());
+    assert!(vault.read(yvault::SIGNIN).unwrap().is_none());
     assert_eq!(ch.scopes.len(), 2);
 
     // Status reads the config only, unless asked to check.
@@ -155,8 +159,10 @@ fn sign_in_stores_the_grant_and_the_channel() {
     )
     .unwrap();
     assert_eq!(g.state.borrow().revoked, ["1//test-refresh-token"]);
-    assert!(yvault::load_tokens(vault.as_ref()).unwrap().is_none());
-    assert!(ctx.config().unwrap().channel.is_none());
+    assert!(yvault::load_tokens(vault.as_ref(), SIGNIN)
+        .unwrap()
+        .is_none());
+    assert!(ctx.channel().is_err());
     assert!(vault.read(yvault::CLIENT_SECRET).unwrap().is_some());
 }
 
@@ -212,7 +218,9 @@ fn an_upload_that_loses_its_connection_resumes_and_posts_once() {
 
     // The ledger knows it was posted, and a rerun refuses.
     let sha = ledger::sha256_file(&file).unwrap();
-    let entry = ledger::load(vault.as_ref(), &sha).unwrap().unwrap();
+    let entry = ledger::load(vault.as_ref(), UPLOADS_PREFIX, &sha)
+        .unwrap()
+        .unwrap();
     assert_eq!(entry.video_id.as_deref(), Some(id.as_str()));
     assert!(entry.session.is_none());
     let again = posts::create_doc(&ctx, &create_args(&file), &g).unwrap_err();
@@ -244,6 +252,7 @@ fn a_rerun_finishes_an_upload_a_dead_network_stopped() {
     let sha = ledger::sha256_file(&file).unwrap();
     ledger::save(
         vault.as_ref(),
+        UPLOADS_PREFIX,
         &ledger::Entry {
             sha256: sha.clone(),
             size: d.size,
@@ -260,7 +269,7 @@ fn a_rerun_finishes_an_upload_a_dead_network_stopped() {
     let e = posts::create_doc(&ctx, &args, &g).unwrap_err();
     assert_eq!(e.exit_code(), 5);
     assert!(e.remedy().unwrap_or_default().contains("again"), "{e}");
-    assert!(ledger::load(vault.as_ref(), &sha)
+    assert!(ledger::load(vault.as_ref(), UPLOADS_PREFIX, &sha)
         .unwrap()
         .unwrap()
         .session
@@ -296,6 +305,7 @@ fn an_expired_session_starts_the_upload_over_once() {
     let sha = ledger::sha256_file(&file).unwrap();
     ledger::save(
         vault.as_ref(),
+        UPLOADS_PREFIX,
         &ledger::Entry {
             sha256: sha,
             size: d.size,
@@ -431,7 +441,9 @@ fn an_ended_access_token_is_renewed_once_and_stored() {
     g.state.borrow_mut().refuse_next = true;
     posts::get_doc(&ctx, "vid00000002", &g).unwrap();
     assert_eq!(g.state.borrow().token_grants, ["refresh_token"]);
-    let stored = yvault::load_tokens(vault.as_ref()).unwrap().unwrap();
+    let stored = yvault::load_tokens(vault.as_ref(), SIGNIN)
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.access_token, "ya29.test-access-token-2");
     // The refresh token is kept when the answer carries none.
     assert!(stored.refresh_token.is_some());
@@ -1014,4 +1026,46 @@ fn every_document_reads_as_social_v1() {
         2
     );
     assert_eq!(PROFILE, "social/v1");
+}
+
+#[test]
+fn the_adopted_profile_uses_the_earlier_sign_in_where_it_is() {
+    use pk_cli_config::profile::ProfileName;
+    use youtube::commands::Account;
+    let dir = temp_dir();
+    // What the CLI kept before profiles: the sign-in at `signin`, the
+    // channel at the config's top level, a ledger under `upload/`.
+    let (mut ctx, vault) = signed_in(&dir);
+    let tokens = yvault::load_tokens(vault.as_ref(), SIGNIN)
+        .unwrap()
+        .unwrap();
+    vault.delete(SIGNIN).unwrap();
+    yvault::save_tokens(vault.as_ref(), yvault::SIGNIN, &tokens).unwrap();
+    let channel = ctx.channel().unwrap();
+    let home = ProfileName::parse("home").unwrap();
+    let mut cfg = ctx.config().unwrap();
+    cfg.set_channel_of(&ProfileName::parse(TEST_PROFILE).unwrap(), None)
+        .unwrap();
+    cfg.channel = Some(channel.clone());
+    cfg.profiles
+        .adopt_legacy(home.clone(), yvault::SIGNIN)
+        .unwrap();
+    ctx.store.save(&cfg).unwrap();
+    ctx.account = Some(Account::of(&cfg.profiles, home));
+    let account = ctx.account().unwrap().clone();
+    assert_eq!(account.signin, "signin");
+    assert_eq!(account.uploads, "upload/");
+
+    // It reads the earlier channel and acts with the earlier sign-in.
+    assert_eq!(ctx.channel().unwrap(), channel);
+    let g = FakeGoogle::new();
+    auth::status_with(&ctx, &StatusArgs { check: true }, &g).unwrap();
+    assert_eq!(g.calls(), 1);
+    // Profile `work`, never signed in, is still signed out.
+    ctx.account = Some(Account::of(
+        &cfg.profiles,
+        ProfileName::parse(TEST_PROFILE).unwrap(),
+    ));
+    assert_eq!(ctx.channel().unwrap_err().exit_code(), 3);
+    assert_eq!(ctx.session(&g).err().unwrap().exit_code(), 3);
 }

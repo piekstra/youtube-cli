@@ -12,13 +12,14 @@ use std::sync::Arc;
 
 use pk_cli_auth::oauth::{TokenResponse, TokenSet};
 use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_config::profile::ProfileName;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::transport::{HttpRequest, HttpResponse, Transport};
 use pk_cli_core::{CliError, CommonArgs};
 use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
-use youtube::commands::Ctx;
+use youtube::commands::{Account, Ctx};
 use youtube::config::{Channel, Config};
 use youtube::vault::{self, MemoryVault, Vault};
 
@@ -26,6 +27,10 @@ pub const BASE: &str = "http://127.0.0.1:9";
 pub const CHANNEL: &str = "UCtestchannel00000000001";
 pub const UPLOADS: &str = "UUtestchannel00000000001";
 pub const CLIENT_ID: &str = "000-test.apps.googleusercontent.com";
+/// The profile every test context acts as, and its vault entries.
+pub const TEST_PROFILE: &str = "work";
+pub const SIGNIN: &str = "work/signin";
+pub const UPLOADS_PREFIX: &str = "work/upload/";
 
 pub fn fixture(name: &str) -> Value {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -479,11 +484,15 @@ pub fn ctx(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
         time_zone: Some("Asia/Tokyo".into()),
         ..Config::default()
     };
+    let mut cfg = cfg;
+    cfg.profiles.add(ProfileName::parse(TEST_PROFILE).unwrap());
     store.save(&cfg).unwrap();
+    let account = Account::of(&cfg.profiles, ProfileName::parse(TEST_PROFILE).unwrap());
     vault
         .write(vault::CLIENT_SECRET, &Secret::new("test-client-secret"))
         .unwrap();
     let ctx = Ctx {
+        account: Some(account),
         common: CommonArgs {
             json: true,
             quiet: true,
@@ -505,15 +514,13 @@ pub fn signed_in(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
     let (ctx, vault) = ctx(dir);
     let answer = TokenResponse::parse(&fixture("token.json").to_string()).unwrap();
     let tokens = TokenSet::from_response(answer, youtube::session::now(), None);
-    vault::save_tokens(vault.as_ref(), &tokens).unwrap();
-    ctx.update_config(|c| {
-        c.channel = Some(Channel {
-            id: CHANNEL.into(),
-            title: "Test Channel".into(),
-            uploads: UPLOADS.into(),
-            scopes: vec!["youtube.upload".into(), "youtube.force-ssl".into()],
-        })
-    })
+    vault::save_tokens(vault.as_ref(), SIGNIN, &tokens).unwrap();
+    ctx.set_channel(Some(Channel {
+        id: CHANNEL.into(),
+        title: "Test Channel".into(),
+        uploads: UPLOADS.into(),
+        scopes: vec!["youtube.upload".into(), "youtube.force-ssl".into()],
+    }))
     .unwrap();
     (ctx, vault)
 }

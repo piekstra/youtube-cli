@@ -4,8 +4,9 @@
 their counts, and reads and answers comments, through the YouTube Data API
 v3. It conforms to piekstra-cli/1 and the `social/v1` profile, on the
 `pk-cli-*` crates from [cli-common](https://github.com/piekstra/cli-common)
-(v0.46.0: byte bodies in the transport for uploads since v0.45.0, and
-`pk-cli-social`, the profile's types and its answered rule).
+(v0.49.0: byte bodies in the transport for uploads since v0.45.0,
+`pk-cli-social`, the profile's types and its answered rule, and the
+required `--profile` with the `profiles` command since v0.48.0).
 
 ## Layout
 
@@ -13,7 +14,8 @@ v3. It conforms to piekstra-cli/1 and the `social/v1` profile, on the
 |---|---|
 | `src/main.rs` | Dispatch, `info`, exit codes. |
 | `src/cli.rs` | The clap tree. |
-| `src/commands/*.rs` | One module per command group. `mod.rs` holds `Ctx`: config, the vault, the refresh lock, the browser opener, the wait between tries, the piece size. Each command builds its document in a `*_doc` function and prints it separately, so the tests read the document. |
+| `src/commands/profiles.rs` | `profiles list\|add\|rename\|remove\|adopt` over cli-common's command: where a profile's entries are, and the sign-in kept before profiles (the vault entry `signin`, which `adopt` names). |
+| `src/commands/*.rs` | One module per command group. `mod.rs` holds `Ctx`, with the `Account` (`--profile`) every account command requires first: config, the vault, the refresh lock, the browser opener, the wait between tries, the piece size. Each command builds its document in a `*_doc` function and prints it separately, so the tests read the document. |
 | `src/google.rs` | Google's endpoints, the two scopes, quota constants, addresses. |
 | `src/config.rs` | The client id, the channel, defaults for new posts, and endpoint overrides (tests; only Google's https hosts or this machine). |
 | `src/vault.rs` | The vault behind a trait (memory in tests) and its entry names. |
@@ -45,8 +47,19 @@ v3. It conforms to piekstra-cli/1 and the `social/v1` profile, on the
 real Keychain (`YOUTUBE_KEYCHAIN_SERVICE` names an empty test service; the
 end-to-end tests use an in-memory vault), opens a browser or reaches Google.
 
+## Profiles
+
+Every command that touches a channel or its sign-in calls `Ctx::require`
+first (`main.rs`), before the Keychain or the network: no `--profile` is
+exit 2 listing the names. A profile's vault entries are `<profile>/signin`
+and `<profile>/upload/<sha256>`; its channel is in its config settings. The
+profile that adopted the earlier sign-in keeps `signin`, `upload/…` and the
+config's top-level `channel` where they were. `client/secret`, the OAuth
+client, is shared; the names `client` and `upload` are refused as profiles.
+
 ## Keychain
 
-Every new binary prompts once for the vault key. `youtube auth key` checks
+Every new binary prompts once for the vault key. `youtube --profile <NAME>
+auth key` checks
 it with someone at the screen; `--no-dialog` never prompts. A `youtube` call
 that hangs is waiting on that dialog: stop calling it.

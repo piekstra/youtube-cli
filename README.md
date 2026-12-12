@@ -10,9 +10,34 @@ social commands.
 
 Unofficial; not affiliated with or endorsed by YouTube or Google.
 
-It acts only on the signed-in channel: it uploads to it, reads its videos
+It acts only on a signed-in channel: it uploads to it, reads its videos
 and the comments on them, replies as it, and sets its description and
 keywords. It does not like, follow, subscribe or comment anywhere else.
+
+## Profiles
+
+Each channel is a profile, named by you (`work`, `home`). Every command
+that touches a channel or its sign-in needs `--profile <NAME>`; there is
+no default profile, no environment variable picks one, and a lone profile
+is not picked for you. Without it a command exits 2, listing the profiles.
+
+```sh
+youtube profiles list                 # the names
+youtube profiles add home             # then: youtube --profile home auth login
+youtube profiles rename home brand
+youtube profiles remove brand         # asks first; --force to skip
+youtube profiles adopt work           # names the sign-in kept before profiles
+```
+
+`--help`, `--version`, `info`, `profiles`, `quota`, `config`, `auth
+set-client`, `self-update` and `completions` need no profile. The OAuth
+client and the defaults for new posts (`config`) are shared: every profile
+signs in through the same Google Cloud project, and so shares its quota.
+
+A profile's sign-in and upload ledger are vault entries under its name, so
+adding a profile asks the Keychain for nothing new. An install from before
+profiles had one sign-in; `youtube profiles adopt <NAME>` names it, leaving
+it where it is (no Keychain dialog, no new sign-in).
 
 ## Commands
 
@@ -23,6 +48,7 @@ keywords. It does not like, follow, subscribe or comment anywhere else.
 | `auth logout [--keep-grant] [--forget]` | Remove the sign-in and revoke it at Google | `auth-logout/v1` |
 | `auth set-client --json-stdin` | Store the OAuth client from Google's JSON file | `auth-set-client/v1` |
 | `auth key` | Read the vault's key from the Keychain and say whether macOS asked | `auth-key/v1` |
+| `profiles list\|add\|rename\|remove\|adopt` | The profiles, one channel each (no `--profile`) | `profile-list/v1`, `profile-change/v1` |
 | `channel [show]` | The channel's id, handle, address, description, keywords and counts | `channel/v1` |
 | `channel set --description-file <F> [--keyword K]…` | Change the channel's description, keywords or default language, keeping its other settings | `channel-update/v1` |
 | `accounts list` | The channel as a `social/v1` account | `account-list/v1` |
@@ -37,9 +63,11 @@ keywords. It does not like, follow, subscribe or comment anywhere else.
 | `categories [--region CC]` | The category ids `--category` takes | `category-list/v1` |
 | `quota` | What each command costs against the daily quota | `quota/v1` |
 | `api <METHOD> <PATH>` | One request to the Data API as the channel | `api-response/v1` |
-| `config path\|show\|set\|unset` | Non-secret settings | `config/v1` |
+| `config path\|show\|set\|unset` | Non-secret settings, shared by every profile | `config/v1` |
 | `self-update`, `completions`, `info` | The family's standard commands | |
 
+Every command but `profiles`, `quota`, `config`, `auth set-client` and
+the standard ones takes the required `--profile <NAME>` (Profiles, above).
 Every command takes `--json` and prints one JSON document. Every write
 (`posts create`, `comments reply`, `channel set`, `posts forget`, `api` with
 a method other than GET) asks first, takes `--force` to skip the question,
@@ -74,29 +102,35 @@ to make. In order:
 6. **Store the client**: `youtube auth set-client --json-stdin <
    client_secret_….json`. The id goes in the config, the secret in the
    Keychain-sealed vault. Delete the downloaded file afterwards.
-7. **Check the Keychain**: `youtube auth key`. macOS asks once for a new
-   binary; choose Always Allow.
-8. **Sign in**: `youtube auth login`. Pick the account (and, for a Brand
-   Account, the channel) that should post, and allow both permissions.
-9. **Set the defaults for new posts** (optional): `youtube config set
+7. **Add a profile** for the channel: `youtube profiles add <NAME>`
+   (`work`, say).
+8. **Check the Keychain**: `youtube --profile work auth key`. macOS asks
+   once for a new binary; choose Always Allow.
+9. **Sign in**: `youtube --profile work auth login`. Pick the account (and,
+   for a Brand Account, the channel) that should post, and allow both
+   permissions.
+10. **Set the defaults for new posts** (optional): `youtube config set
    time_zone <Area/City>` with your own IANA zone (`Asia/Tokyo`, for
    example; unset, the machine's zone is used), `youtube config set
    made_for_kids false`, `youtube config set category_id 22` (`youtube
-   categories` lists ids).
-10. **Check it**: `youtube auth status --check` and `youtube posts list`.
+   --profile work categories` lists ids).
+11. **Check it**: `youtube --profile work auth status --check` and
+    `youtube --profile work posts list`.
+
+A second channel is steps 7 to 9 under another name.
 
 ## Posting
 
 ```sh
 # Scheduled: private now, public at the time given (local to time_zone).
-youtube posts create short.mp4 --title "Hearth" \
+youtube --profile work posts create short.mp4 --title "Hearth" \
   --caption-file caption.txt --publish-at 2026-12-20T19:00 --tag pixoo
 
 # Now, without the question.
-youtube posts create short.mp4 --caption "Hearth" --privacy public --force
+youtube --profile work posts create short.mp4 --caption "Hearth" --privacy public --force
 
 # What would be sent, with no Keychain read and no request.
-youtube posts create short.mp4 --caption "Hearth" --privacy public --dry-run --json
+youtube --profile work posts create short.mp4 --caption "Hearth" --privacy public --dry-run --json
 ```
 
 - **Privacy is required**: `--privacy public|unlisted|private`, or
@@ -128,10 +162,10 @@ youtube posts create short.mp4 --caption "Hearth" --privacy public --dry-run --j
 ## The channel's description
 
 ```sh
-youtube channel                                   # what it holds now
-youtube channel set --description-file bio.txt \
+youtube --profile work channel                    # what it holds now
+youtube --profile work channel set --description-file bio.txt \
   --keyword "pixel art" --keyword pixoo --dry-run # what would change
-youtube channel set --description-file bio.txt \
+youtube --profile work channel set --description-file bio.txt \
   --keyword "pixel art" --keyword pixoo           # asks, sends, reads back
 ```
 
@@ -153,9 +187,9 @@ youtube channel set --description-file bio.txt \
 ## Comments
 
 ```sh
-youtube comments unanswered            # what waits for an answer, newest first
-youtube comments list <POST_ID>        # every thread, with all replies
-youtube comments reply <POST_ID> <COMMENT_ID> "Thank you!"
+youtube --profile work comments unanswered      # what waits for an answer, newest first
+youtube --profile work comments list <POST_ID>  # every thread, with all replies
+youtube --profile work comments reply <POST_ID> <COMMENT_ID> "Thank you!"
 ```
 
 - A comment waits for an answer when someone else wrote it and no reply of
@@ -216,16 +250,18 @@ with reason `quota_exceeded`, and is not retried. A rate limit is retried.
 
 ## Data and privacy
 
-- The OAuth client secret and the sign-in live in the CLI's vault:
+- The OAuth client secret and each profile's sign-in live in the CLI's vault:
   files under the config directory, sealed with one key in the macOS
   Keychain (service `piekstra.youtube`). They are never printed, logged or
   passed on the command line.
 - The CLI stores no data it reads from YouTube. Every list is read live.
-  The upload ledger, in the vault, holds each uploaded file's SHA-256 and
+  The upload ledger, in the vault and one per profile, holds each uploaded file's SHA-256 and
   size, the title it was given, when it was sent, the video id, and while an
   upload is open, its session's address.
-- `auth logout` revokes the grant at Google and removes the sign-in.
-  `--forget` also removes the OAuth client. You can also remove access at
+- `youtube --profile <NAME> auth logout` revokes that profile's grant at
+  Google and removes its sign-in. `--forget` also removes the OAuth client,
+  which every profile shares. `profiles remove <NAME>` removes a profile's
+  sign-in and ledger from this machine without revoking the grant. You can also remove access at
   myaccount.google.com/connections.
 - Use of the YouTube API is subject to the
   [YouTube Terms of Service](https://www.youtube.com/t/terms), the
@@ -236,7 +272,8 @@ with reason `quota_exceeded`, and is not retried. A rate limit is retried.
 
 ```sh
 make install          # builds with Cargo.lock, installs to ~/.cargo/bin, signs it
-youtube auth key      # the first command after an install, with someone at the screen
+youtube profiles adopt work           # once, on an install that had a sign-in before profiles
+youtube --profile work auth key      # the first command after an install, with someone at the screen
 ```
 
 Releases, once published, carry macOS and Linux binaries;

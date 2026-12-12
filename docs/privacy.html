@@ -77,15 +77,15 @@ requirements.</p>
 
 <h2>Revoking access and deleting data</h2>
 <ul>
-  <li><code>youtube auth logout</code> revokes the sign-in at Google and
-    deletes it from your computer. <code>youtube auth logout --forget</code>
+  <li><code>youtube --profile &lt;NAME&gt; auth logout</code> revokes the sign-in at Google and
+    deletes it from your computer. <code>youtube --profile &lt;NAME&gt; auth logout --forget</code>
     also deletes the OAuth client.</li>
   <li>You can also revoke youtube-cli's access at any time in your Google
     Account's security settings:
     <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.
-    Then run <code>youtube auth logout</code> to delete the stored
+    Then run <code>youtube --profile &lt;NAME&gt; auth logout</code> to delete the stored
     sign-in.</li>
-  <li><code>youtube posts forget &lt;sha256&gt;</code> deletes one entry of
+  <li><code>youtube --profile &lt;NAME&gt; posts forget &lt;sha256&gt;</code> deletes one entry of
     the upload record.</li>
   <li>Everything youtube-cli keeps is in the folder
     <code>~/.config/youtube</code> (the settings file and the encrypted
