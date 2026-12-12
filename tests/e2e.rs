@@ -1075,6 +1075,77 @@ fn the_adopted_profile_uses_the_earlier_sign_in_where_it_is() {
     assert_eq!(ctx.session(&g).err().unwrap().exit_code(), 3);
 }
 
+/// CHANGELOG, "Rolling back to 0.1.x": its file steps, there and back, with
+/// what 0.1 writes in between.
+#[test]
+fn the_way_back_to_0_1_and_up_again_gives_back_working_profiles() {
+    let dir = temp_dir();
+    let (mut ctx, vault) = signed_in(&dir);
+    let at = |f: &str| dir.join(f);
+    let json =
+        |f: &str| -> Value { serde_json::from_slice(&std::fs::read(at(f)).unwrap()).unwrap() };
+    let tokens = yvault::load_tokens(vault.as_ref(), SIGNIN)
+        .unwrap()
+        .unwrap();
+    let channel = ctx.channel().unwrap();
+
+    // An install of 0.1: one sign-in, its channel at the top level.
+    vault.delete(SIGNIN).unwrap();
+    yvault::save_tokens(vault.as_ref(), yvault::SIGNIN, &tokens).unwrap();
+    let mut old = json("config.json");
+    old.as_object_mut().unwrap().remove("profiles");
+    old["channel"] = serde_json::to_value(&channel).unwrap();
+    std::fs::write(at("config.json"), old.to_string()).unwrap();
+
+    // Upgraded: `work` adopts it and signs in again, `home` is added.
+    let (work, home) = (profile("work"), profile("home"));
+    ctx.update_config(|c| c.profiles.adopt_legacy(work.clone(), yvault::SIGNIN))
+        .unwrap();
+    ctx.update_config(|c| {
+        c.profiles.add(home.clone());
+        c.set_channel_of(&work, Some(channel.clone()))?;
+        c.set_channel_of(&home, Some(channel.clone()))
+    })
+    .unwrap();
+    yvault::save_tokens(vault.as_ref(), "home/signin", &tokens).unwrap();
+    let upgraded = json("config.json");
+    assert!(upgraded.get("channel").is_none());
+
+    // Back to 0.1, which finds its channel, and writes the config.
+    std::fs::copy(at("config.json"), at("config.json.profiles")).unwrap();
+    std::fs::copy(at("config.json.pre-profiles"), at("config.json")).unwrap();
+    let mut old = json("config.json");
+    assert_eq!(old["channel"]["id"], CHANNEL);
+    assert!(old.get("profiles").is_none());
+    old["time_zone"] = "Europe/Paris".into();
+    std::fs::write(at("config.json"), old.to_string()).unwrap();
+
+    // Up again.
+    std::fs::copy(at("config.json"), at("config.json.pre-profiles")).unwrap();
+    std::fs::rename(at("config.json.profiles"), at("config.json")).unwrap();
+    assert_eq!(json("config.json"), upgraded);
+    let cfg = ctx.config().unwrap();
+    for (name, signin, uploads) in [
+        (&work, yvault::SIGNIN, "upload/"),
+        (&home, "home/signin", "home/upload/"),
+    ] {
+        let prof = ProfileUse::of(&cfg.profiles, name.clone());
+        assert_eq!(
+            (prof.signin.as_str(), prof.uploads.as_str()),
+            (signin, uploads)
+        );
+        ctx.profile = Some(prof);
+        assert_eq!(ctx.channel().unwrap(), channel);
+        let g = FakeGoogle::new();
+        auth::status_with(&ctx, &StatusArgs { check: true }, &g).unwrap();
+        assert_eq!(g.calls(), 1, "{name}");
+    }
+    // A later change leaves the copy: what 0.1 wrote last, for another way
+    // back.
+    ctx.update_config(|c| c.set("category_id", "22")).unwrap();
+    assert_eq!(json("config.json.pre-profiles"), old);
+}
+
 #[test]
 fn forget_leaves_a_sign_in_no_profile_has_adopted() {
     let dir = temp_dir();

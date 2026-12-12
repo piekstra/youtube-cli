@@ -276,6 +276,8 @@ with reason `quota_exceeded`, and is not retried. A rate limit is retried.
   playlist, the granted scopes and the defaults for new posts, and no secret.
   `auth logout --forget` of the adopted profile, or one that removes the OAuth
   client, deletes it, and so does `profiles remove` of the adopted profile.
+  [CHANGELOG.md](CHANGELOG.md), "Rolling back to 0.1.x", has the steps for
+  going back and returning without losing the profiles.
 - You can also remove access at myaccount.google.com/connections.
 - Use of the YouTube API is subject to the
   [YouTube Terms of Service](https://www.youtube.com/t/terms), the
