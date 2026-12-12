@@ -8,7 +8,7 @@ use pk_cli_core::{confirm, output, CliError};
 use pk_cli_social::PostCreate;
 use serde_json::{json, Map, Value};
 
-use super::{check_id, size, to_json, transport, Ctx, BIN};
+use super::{check_id, size, to_json, transport, Ctx, ProfileUse, BIN};
 use crate::cli::{CreateArgs, ListArgs, PostsCmd};
 use crate::config::Config;
 use crate::google;
@@ -59,7 +59,8 @@ pub fn draft(a: &CreateArgs, cfg: &Config, now: jiff::Timestamp) -> Result<Draft
     if let Some(c) = &a.category {
         if c.is_empty() || !c.chars().all(|ch| ch.is_ascii_digit()) {
             return Err(CliError::Usage(format!(
-                "--category `{c}` is not a category id (`{BIN} categories` lists them)"
+                "--category `{c}` is not a category id (`{BIN} --profile <NAME> categories` lists \
+                 them)"
             )));
         }
     }
@@ -203,7 +204,7 @@ pub fn create_doc<T: Transport>(ctx: &Ctx, a: &CreateArgs, t: &T) -> Result<Valu
     let sha = ledger::sha256_file(&d.file)?;
     let details = ledger::sha256_text(&d.resource().to_string());
     let s = ctx.session(t)?;
-    let mut entry = match ledger::load(ctx.vault.as_ref(), &sha)? {
+    let mut entry = match ledger_entry(ctx, &sha)? {
         Some(e) if e.video_id.is_some() && !a.again => {
             let id = e.video_id.clone().unwrap_or_default();
             return Err(CliError::Usage(format!(
@@ -223,8 +224,9 @@ pub fn create_doc<T: Transport>(ctx: &Ctx, a: &CreateArgs, t: &T) -> Result<Valu
                     e.title
                 ))
                 .with_remedy(format!(
-                    "run the same command as before to finish it, or `{BIN} posts forget {sha}` \
-                     to start over"
+                    "run the same command as before to finish it, or `{}` to start \
+                     over",
+                    ctx.profile()?.command(&format!("posts forget {sha}"))
                 )));
             }
             ctx.note("Resuming the upload this file started before.");
@@ -246,9 +248,9 @@ pub fn create_doc<T: Transport>(ctx: &Ctx, a: &CreateArgs, t: &T) -> Result<Valu
     let id = youtube::text(&video["id"])
         .ok_or_else(|| CliError::Upstream("YouTube finished the upload without an id".into()))?;
     entry.video_id = Some(id.clone());
-    entry.session = None;
+    let session = entry.session.take();
     entry.finished_at = Some(stamp());
-    if let Err(e) = ledger::save(ctx.vault.as_ref(), &entry) {
+    if let Err(e) = record_done(ctx, &entry, session.as_deref()) {
         eprintln!(
             "warning: the video is up ({id}), but the upload ledger was not updated ({}); a \
              rerun of this file would not know it was posted",
@@ -328,7 +330,7 @@ fn send<T: Transport>(
                 let u = upload::open_session(s, &s.upload_base, d)?;
                 entry.session = Some(u.clone());
                 entry.details = Some(ledger::sha256_text(&d.resource().to_string()));
-                ledger::save(ctx.vault.as_ref(), entry)?;
+                record_open(ctx, entry)?;
                 u
             }
         };
@@ -345,6 +347,59 @@ fn send<T: Transport>(
     Err(CliError::Upstream(
         "YouTube's new upload session expired at once".into(),
     ))
+}
+
+/// Record an opened upload before any of the file is sent. The profile must
+/// still be what this run resolved at its start: a rename or removal
+/// meanwhile moved or deleted its ledger, and a record written under the old
+/// name is one no later run would look at, so the file could post twice.
+///
+/// `profiles rename` and `remove` hold the same refresh lock while they move
+/// or delete the entries, and change the config only afterwards. The sign-in's
+/// file shows the first (it goes with the ledger, and is looked for without
+/// reading the key), the config the second.
+fn record_open(ctx: &Ctx, entry: &Entry) -> Result<(), CliError> {
+    ctx.lock.hold(|| {
+        ctx.update_config(|cfg| {
+            let prof = ctx.unchanged(cfg)?;
+            if !ctx.vault.contains(&prof.signin)? {
+                return Err(CliError::Other(format!(
+                    "profile `{}` was signed out, renamed or removed while this command ran; \
+                     nothing of the video was sent",
+                    prof.name
+                ))
+                .with_remedy(format!(
+                    "`{BIN} profiles list` names the profiles; run the command again with one"
+                )));
+            }
+            ledger::save(ctx.vault.as_ref(), &prof.uploads, entry)
+        })
+    })
+}
+
+/// Record a finished upload where its open record is now: a rename while the
+/// file was going up took the record along.
+fn record_done(ctx: &Ctx, entry: &Entry, session: Option<&str>) -> Result<(), CliError> {
+    let found = ctx.lock.hold(|| {
+        ctx.update_config(|cfg| {
+            for name in cfg.profiles.names() {
+                let prof = ProfileUse::of(&cfg.profiles, name.clone());
+                let open = ledger::load(ctx.vault.as_ref(), &prof.uploads, &entry.sha256);
+                if matches!(open, Ok(Some(e)) if e.session.is_some() && e.session.as_deref() == session)
+                {
+                    ledger::save(ctx.vault.as_ref(), &prof.uploads, entry)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    })?;
+    if found {
+        Ok(())
+    } else {
+        // `posts forget` took the open record; the post is still worth one.
+        record_open(ctx, entry)
+    }
 }
 
 fn stamp() -> String {
@@ -484,7 +539,7 @@ pub fn get_doc<T: Transport>(ctx: &Ctx, id: &str, t: &T) -> Result<Value, CliErr
 }
 
 fn uploads(ctx: &Ctx) -> Result<(), CliError> {
-    let (entries, bad) = ledger::all(ctx.vault.as_ref())?;
+    let (entries, bad) = ledger::all(ctx.vault.as_ref(), &ctx.profile()?.uploads)?;
     let items: Vec<Value> = entries
         .iter()
         .map(|e| {
@@ -509,7 +564,10 @@ fn uploads(ctx: &Ctx) -> Result<(), CliError> {
     for sha in bad {
         page.warn(
             "unreadable",
-            format!("the entry {sha} does not read; `{BIN} posts forget {sha}` removes it"),
+            format!(
+                "the entry {sha} does not read; `{}` removes it",
+                ctx.profile()?.command(&format!("posts forget {sha}"))
+            ),
         );
     }
     let doc = to_json(&page)?;
@@ -533,10 +591,27 @@ fn uploads(ctx: &Ctx) -> Result<(), CliError> {
     Ok(())
 }
 
-fn forget(ctx: &Ctx, sha: &str, dry_run: bool, force: bool) -> Result<(), CliError> {
+/// The profile's ledger entry for a file. One that does not read is an error
+/// naming the command that removes it.
+fn ledger_entry(ctx: &Ctx, sha: &str) -> Result<Option<Entry>, CliError> {
+    let prof = ctx.profile()?;
+    ledger::load(ctx.vault.as_ref(), &prof.uploads, sha).map_err(|e| {
+        if e.reason() == Some(ledger::UNREADABLE) {
+            e.with_remedy(format!(
+                "`{}` removes it",
+                prof.command(&format!("posts forget {sha}"))
+            ))
+        } else {
+            e
+        }
+    })
+}
+
+pub fn forget(ctx: &Ctx, sha: &str, dry_run: bool, force: bool) -> Result<(), CliError> {
     if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(CliError::Usage(format!(
-            "`{sha}` is not a SHA-256 (64 hex digits; `{BIN} posts uploads` lists them)"
+            "`{sha}` is not a SHA-256 (64 hex digits; `{}` lists them)",
+            ctx.profile()?.command("posts uploads")
         )));
     }
     let sha = sha.to_ascii_lowercase();
@@ -551,20 +626,29 @@ fn forget(ctx: &Ctx, sha: &str, dry_run: bool, force: bool) -> Result<(), CliErr
             ),
         )?;
     }
-    let Some(entry) = ledger::load(ctx.vault.as_ref(), &sha)? else {
-        return Err(CliError::NotFound(format!(
-            "the upload ledger has no entry {sha}"
-        )));
+    // An entry that does not read is still there to remove: this command is
+    // the one its error names.
+    let entry = match ledger_entry(ctx, &sha) {
+        Ok(Some(entry)) => Some(entry),
+        Ok(None) => {
+            return Err(CliError::NotFound(format!(
+                "the upload ledger has no entry {sha}"
+            )))
+        }
+        Err(e) if e.reason() == Some(ledger::UNREADABLE) => None,
+        Err(e) => return Err(e),
     };
-    let removed = !dry_run && ledger::remove(ctx.vault.as_ref(), &sha)?;
+    let removed = !dry_run && ledger::remove(ctx.vault.as_ref(), &ctx.profile()?.uploads, &sha)?;
     let mut doc = json!({
         "sha256": sha,
-        "title": entry.title,
         "removed": removed,
         "dry_run": dry_run,
     });
-    if let Some(id) = &entry.video_id {
-        doc["video_id"] = json!(id);
+    if let Some(entry) = &entry {
+        doc["title"] = json!(entry.title);
+        if let Some(id) = &entry.video_id {
+            doc["video_id"] = json!(id);
+        }
     }
     output::emit(ctx.json(), "upload-forget", doc, |v| {
         println!(

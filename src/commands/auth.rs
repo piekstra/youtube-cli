@@ -9,9 +9,9 @@ use pk_cli_core::{block_on, output, CliError, Reason};
 use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
-use super::{transport, Ctx, BIN};
+use super::{transport, Ctx, ProfileUse, BIN};
 use crate::cli::{AuthCmd, LoginArgs, LogoutArgs, SetClientArgs, StatusArgs};
-use crate::config::Channel;
+use crate::config::{Channel, Config};
 use crate::google;
 use crate::session::{now, Session};
 use crate::vault;
@@ -42,6 +42,7 @@ fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
 
 /// The sign-in over `t`, so the tests run it against a local stand-in.
 pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), CliError> {
+    let prof = ctx.profile()?;
     if a.timeout == 0 {
         return Err(CliError::Usage(
             "--timeout must be at least 1 minute".into(),
@@ -94,8 +95,9 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
             "Google gave no refresh token, so the sign-in would last an hour".into(),
         )
         .with_remedy(format!(
-            "remove youtube's access at {} and run `{BIN} auth login` again",
-            google::PERMISSIONS_URL
+            "remove youtube's access at {} and run `{}` again",
+            google::PERMISSIONS_URL,
+            prof.login()
         )));
     }
     let granted: Vec<String> = google::granted(tokens.scope.as_deref().unwrap_or_default())
@@ -114,7 +116,8 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
         ))
         .because(Reason::Forbidden)
         .with_remedy(format!(
-            "run `{BIN} auth login` again and tick every box on Google's page"
+            "run `{}` again and tick every box on Google's page",
+            prof.login()
         )));
     }
     // The channel the grant acts as. The session's renewal reads the vault,
@@ -127,32 +130,65 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
             ctx.client(&cfg)?,
             cfg.api_base().to_string(),
             cfg.upload_base().to_string(),
+            prof.clone(),
             tokens.clone(),
         );
         s.sleep = ctx.sleep;
         youtube::my_channel(&s)?
     };
-    ctx.lock
-        .store_signin(|| vault::save_tokens(ctx.vault.as_ref(), &tokens))?;
-    let before = cfg.channel.clone();
-    ctx.update_config(|c| {
-        c.channel = Some(Channel {
-            id: channel.id.clone(),
-            title: channel.title.clone(),
-            uploads: channel.uploads.clone(),
-            scopes: granted.clone(),
-        })
+    // What this sign-in replaces, and what it stored, for putting it back if
+    // the config then refuses the channel. An earlier sign-in that does not
+    // read is none: replacing it is the remedy its error names.
+    let (previous, stored) = ctx.lock.store_signin(|| {
+        let previous = ctx.vault.read(&prof.signin).ok().flatten();
+        vault::save_tokens(ctx.vault.as_ref(), &prof.signin, &tokens)?;
+        Ok((previous, ctx.vault.read(&prof.signin)?))
     })?;
+    let recorded = ctx.update_profile(|now, prof| {
+        if now.client_id != cfg.client_id {
+            return Err(CliError::Other(
+                "the OAuth client was changed during the sign-in, which only the earlier \
+                 client can renew"
+                    .into(),
+            )
+            .with_remedy(format!("run `{}` again", prof.login())));
+        }
+        let before = now.channel_of(&prof.name)?;
+        now.set_channel_of(
+            &prof.name,
+            Some(Channel {
+                id: channel.id.clone(),
+                title: channel.title.clone(),
+                uploads: channel.uploads.clone(),
+                scopes: granted.clone(),
+            }),
+        )?;
+        Ok(before)
+    });
+    let before = match recorded {
+        Ok(before) => before,
+        Err(e) => {
+            if let Err(left) = undo_signin(ctx, prof, previous.as_ref(), stored.as_ref()) {
+                eprintln!(
+                    "warning: the new sign-in could not be taken back out of the vault ({left}); \
+                     `{}` before using this profile",
+                    prof.login()
+                );
+            }
+            return Err(e);
+        }
+    };
     if let Some(old) = before.filter(|b| b.id != channel.id) {
         ctx.note(format!(
-            "note: this install was signed in as channel {} before; it now acts as {}",
-            old.id, channel.id
+            "note: profile `{}` was signed in as channel {} before; it now acts as {}",
+            prof.name, old.id, channel.id
         ));
     }
     output::emit(
         ctx.json(),
         "auth-login",
         json!({
+            "profile": prof.name.as_str(),
             "stored": true,
             "verified": true,
             "channel_id": channel.id,
@@ -172,19 +208,63 @@ pub fn login_with<T: Transport>(ctx: &Ctx, a: &LoginArgs, t: &T) -> Result<(), C
     Ok(())
 }
 
+/// Take back a sign-in the config refused to record, so no profile acts as
+/// one channel while its record names another: the sign-in it replaced is put
+/// back, or, with none, or no profile left to own it, the entry is removed.
+/// A rename meanwhile moves the new sign-in, so every profile's entry is
+/// looked at. Only one that still holds what this run `stored` is touched: a
+/// sign-in finished since is not undone.
+fn undo_signin(
+    ctx: &Ctx,
+    prof: &ProfileUse,
+    previous: Option<&Secret>,
+    stored: Option<&Secret>,
+) -> Result<(), CliError> {
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    ctx.lock.hold(|| {
+        let profiles = ctx.config()?.profiles;
+        let owned: Vec<String> = profiles
+            .names()
+            .map(|n| ProfileUse::of(&profiles, n.clone()).signin)
+            .collect();
+        let orphan = (!owned.contains(&prof.signin)).then_some(&prof.signin);
+        for entry in owned.iter().chain(orphan) {
+            let now = ctx.vault.read(entry).ok().flatten();
+            if now.as_ref().map(Secret::expose) != Some(stored.expose()) {
+                continue;
+            }
+            match previous {
+                Some(p) if orphan != Some(entry) => ctx.vault.write(entry, p)?,
+                _ => {
+                    ctx.vault.delete(entry)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 fn status(ctx: &Ctx, a: &StatusArgs) -> Result<(), CliError> {
     status_with(ctx, a, &transport()?)
 }
 
 pub fn status_with<T: Transport>(ctx: &Ctx, a: &StatusArgs, t: &T) -> Result<(), CliError> {
+    let profile = ctx.profile()?;
     let cfg = ctx.config()?;
+    let channel = cfg.channel_of(&profile.name)?;
+    // The text line names the channel from its record; the document's
+    // `account` member carries the same id for auth-status/v1.
+    let channel_id = channel.as_ref().map(|c| c.id.clone());
     let mut v = json!({
         "required": true,
         "method": "browser-session",
-        "authenticated": cfg.channel.is_some(),
-        "account": cfg.channel.as_ref().map(|c| c.id.clone()),
-        "username": cfg.channel.as_ref().map(|c| c.title.clone()),
-        "scopes": cfg.channel.as_ref().map(|c| c.scopes.clone()).unwrap_or_default(),
+        "profile": profile.name.as_str(),
+        "authenticated": channel.is_some(),
+        "account": channel.as_ref().map(|c| c.id.clone()),
+        "username": channel.as_ref().map(|c| c.title.clone()),
+        "scopes": channel.as_ref().map(|c| c.scopes.clone()).unwrap_or_default(),
         "client_configured": cfg.client_id.is_some(),
     });
     let mut code = 0;
@@ -207,17 +287,19 @@ pub fn status_with<T: Transport>(ctx: &Ctx, a: &StatusArgs, t: &T) -> Result<(),
         }
     }
     strip_nulls(&mut v);
+    let login = profile.login();
     output::emit(ctx.json(), "auth-status", v, |v| {
         let who = v["username"].as_str().unwrap_or("-");
+        let profile = v["profile"].as_str().unwrap_or("-");
         if v["authenticated"] == true {
             println!(
-                "Signed in as channel {who} ({})",
-                v["account"].as_str().unwrap_or("-")
+                "Profile {profile}: signed in as channel {who} ({})",
+                channel_id.as_deref().unwrap_or("-")
             );
         } else if let Some(m) = v["error"]["message"].as_str() {
-            println!("Not usable: {m}");
+            println!("Profile {profile}: not usable: {m}");
         } else {
-            println!("Not signed in (`{BIN} auth login`)");
+            println!("Profile {profile}: not signed in (`{login}`)");
         }
         if v["client_configured"] != true {
             println!("No OAuth client is configured (README, Owner steps).");
@@ -239,7 +321,7 @@ fn check<T: Transport>(ctx: &Ctx, t: &T) -> Result<Option<String>, CliError> {
             "the stored sign-in acts as channel {}, not {} as the config records",
             got.id, want.id
         ))
-        .with_remedy(format!("`{BIN} auth login`")));
+        .with_remedy(format!("`{}`", ctx.profile()?.login())));
     }
     Ok(s.tokens().expires_at_rfc3339())
 }
@@ -249,44 +331,12 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
 }
 
 pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(), CliError> {
-    let cfg = ctx.config()?;
-    let stored = ctx.vault.names()?.iter().any(|n| n == vault::SIGNIN);
-    let mut revoked = false;
-    let mut revoke_error = None;
-    if stored && !a.keep_grant {
-        if let Some(tokens) = vault::load_tokens(ctx.vault.as_ref())? {
-            let token = tokens
-                .refresh_token
-                .clone()
-                .unwrap_or(tokens.access_token.clone());
-            match revoke(t, cfg.revoke_url(), &token) {
-                Ok(r) => revoked = r,
-                Err(e) => revoke_error = Some(e),
-            }
-        }
-    }
-    let removed = ctx.lock.forget(|| ctx.vault.delete(vault::SIGNIN))?;
-    let mut client_removed = false;
-    if a.forget {
-        client_removed = ctx.vault.delete(vault::CLIENT_SECRET)?;
-    }
-    ctx.update_config(|c| {
-        c.channel = None;
-        if a.forget {
-            c.client_id = None;
-        }
-    })?;
-    let mut v = json!({
-        "removed": removed,
-        "revoked": revoked,
-        "client_removed": client_removed,
-    });
-    if let Some(e) = &revoke_error {
-        v["revoke_error"] = json!(e.message());
-    }
+    let v = logout_doc(ctx, a, t)?;
+    let said = |k: &str| v[k].as_str().map(str::to_string);
+    let (client_kept, revoke_error) = (said("client_kept"), said("revoke_error"));
     output::emit(ctx.json(), "auth-logout", v, |v| {
         println!(
-            "{}{}{}",
+            "{}{}{}{}",
             if v["removed"] == true {
                 "Signed out"
             } else {
@@ -301,17 +351,145 @@ pub fn logout_with<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<(),
                 "; the OAuth client is removed"
             } else {
                 ""
+            },
+            if v["vault_key_removed"] == true {
+                "; the vault is empty, and its Keychain key is removed"
+            } else {
+                ""
             }
         );
     });
+    if let Some(why) = client_kept {
+        ctx.note(format!("note: the OAuth client is kept: {why}"));
+    }
     if let Some(e) = revoke_error {
         eprintln!(
-            "warning: revoking at Google failed ({}); remove youtube's access at {}",
-            e.message(),
+            "warning: revoking at Google failed ({e}); remove youtube's access at {}",
             google::PERMISSIONS_URL
         );
     }
     Ok(())
+}
+
+/// Sign out, and the `auth-logout` document that says what went.
+pub fn logout_doc<T: Transport>(ctx: &Ctx, a: &LogoutArgs, t: &T) -> Result<Value, CliError> {
+    let prof = ctx.profile()?;
+    let cfg = ctx.config()?;
+    let stored = ctx.vault.contains(&prof.signin)?;
+    let mut revoked = false;
+    let mut revoke_error = None;
+    if stored && !a.keep_grant {
+        if let Some(tokens) = vault::load_tokens(ctx.vault.as_ref(), &prof.signin)? {
+            let token = tokens
+                .refresh_token
+                .clone()
+                .unwrap_or(tokens.access_token.clone());
+            match revoke(t, cfg.revoke_url(), &token) {
+                Ok(r) => revoked = r,
+                Err(e) => revoke_error = Some(e),
+            }
+        }
+    }
+    let removed = ctx.lock.forget(|| ctx.vault.delete(&prof.signin))?;
+    if a.forget {
+        // The key is read here, if at all, so a Keychain dialog does not wait
+        // while the locks below are held. `client_kept` looks again.
+        client_kept(ctx)?;
+    }
+    let change = |now: &mut Config| {
+        let prof = ctx.unchanged(now)?;
+        // A sign-in finished meanwhile keeps the channel it recorded.
+        // `contains` looks for a file; it reads no key.
+        if !ctx.vault.contains(&prof.signin)? {
+            now.set_channel_of(&prof.name, None)?;
+        }
+        if !a.forget {
+            return Ok((false, (false, None)));
+        }
+        // The earlier config's copy goes with the adopted profile's sign-in
+        // or with the client, and stays when neither does.
+        let adopted = now.profiles.legacy_credential(&prof.name).is_some();
+        // A client stored meanwhile stays, with its secret, and so does one
+        // another sign-in needs.
+        if now.client_id.is_some() && now.client_id != cfg.client_id {
+            let why = "another command stored a different client while this one ran";
+            return Ok((adopted, (false, Some(why.to_string()))));
+        }
+        if let Some(why) = client_kept(ctx)? {
+            let stored = now.client_id.is_some() || ctx.vault.contains(vault::CLIENT_SECRET)?;
+            return Ok((adopted, (false, stored.then_some(why))));
+        }
+        let had_id = now.client_id.take().is_some();
+        let had_secret = ctx.vault.delete(vault::CLIENT_SECRET)?;
+        Ok((true, (had_id || had_secret, None)))
+    };
+    let (client_removed, client_kept) = if a.forget {
+        // Under the refresh lock no rename moves a sign-in while the entries
+        // are listed. A sign-in stored after that meets the config without
+        // its client, refuses and takes itself back (`undo_signin`).
+        ctx.lock
+            .hold(|| crate::config::update_dropping_copy(&ctx.store, change))?
+    } else {
+        ctx.update_config(change)?.1
+    };
+    let key_removed = a.forget && ctx.vault.clear_if_empty()?;
+    let mut v = json!({
+        "profile": prof.name.as_str(),
+        "removed": removed,
+        "revoked": revoked,
+        "client_removed": client_removed,
+        "vault_key_removed": key_removed,
+    });
+    if let Some(e) = &revoke_error {
+        v["revoke_error"] = json!(e.message());
+    }
+    if let Some(why) = client_kept {
+        v["client_kept"] = json!(why);
+    }
+    Ok(v)
+}
+
+/// Why `--forget` leaves the shared OAuth client, or `None` when nothing
+/// needs it. Every sign-in does, whether or not a configured profile names it
+/// (one not yet adopted, one a rename moved without committing), so this goes
+/// by the vault's entries and not by the profiles. An upload ledger does not.
+/// Reads the key only when there are entries besides the client's secret.
+fn client_kept(ctx: &Ctx) -> Result<Option<String>, CliError> {
+    let files = ctx.vault.count()?;
+    if files == usize::from(ctx.vault.contains(vault::CLIENT_SECRET)?) {
+        return Ok(None);
+    }
+    let names = match ctx.vault.names() {
+        Ok(names) => names,
+        Err(e) => {
+            return Ok(Some(format!(
+                "whether another sign-in needs it could not be read ({e}); the vault's files are \
+                 in {}",
+                ctx.vault.place()
+            )))
+        }
+    };
+    let signins: Vec<&str> = names
+        .iter()
+        .filter_map(|n| match n.as_str() {
+            vault::SIGNIN => Some("the one from before profiles"),
+            n => n.strip_suffix("/signin"),
+        })
+        .collect();
+    if !signins.is_empty() {
+        return Ok(Some(format!(
+            "other sign-ins need it ({})",
+            signins.join(", ")
+        )));
+    }
+    let unreadable = files.saturating_sub(names.len());
+    Ok((unreadable > 0).then(|| {
+        format!(
+            "{unreadable} file(s) in the vault do not decrypt and may be sign-ins; they are in \
+             {}, to delete there by hand",
+            ctx.vault.place()
+        )
+    }))
 }
 
 /// RFC 7009 revocation. `true` when Google revoked it, `false` when it was
@@ -353,19 +531,24 @@ fn set_client(ctx: &Ctx, a: &SetClientArgs) -> Result<(), CliError> {
         };
         (a.client_id.clone(), secret)
     };
-    let mut cfg = ctx.config()?;
+    // Refuse a bad id before the secret is stored.
     if let Some(id) = &id {
-        cfg.set("client_id", id)?;
+        Config::default().set("client_id", id)?;
     }
     if let Some(s) = &secret {
         ctx.vault.write(vault::CLIENT_SECRET, s)?;
     }
-    ctx.store.save(&cfg)?;
+    let client_id = ctx.update_config(|cfg| {
+        if let Some(id) = &id {
+            cfg.set("client_id", id)?;
+        }
+        Ok(cfg.client_id.clone())
+    })?;
     output::emit(
         ctx.json(),
         "auth-set-client",
         json!({
-            "client_id": cfg.client_id,
+            "client_id": client_id,
             "secret_stored": secret.is_some(),
         }),
         |v| {

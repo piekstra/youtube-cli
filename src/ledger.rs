@@ -7,16 +7,20 @@
 //! it lives in the vault and not in a plain file), and done once YouTube
 //! answered with the video's id. A rerun of `posts create` with the same
 //! file resumes an open entry and refuses a done one unless `--again`.
+//!
+//! Each profile keeps its own ledger, under the prefix its account gives
+//! (`<profile>/upload/`, or `upload/` for the adopted earlier sign-in): a
+//! file posted to one channel is not posted to another.
 
 use std::io::Read;
 use std::path::Path;
 
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::Secret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::vault::{Vault, UPLOAD_PREFIX};
+use crate::vault::Vault;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -65,42 +69,44 @@ pub fn sha256_file(path: &Path) -> Result<String, CliError> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn name(sha256: &str) -> String {
-    format!("{UPLOAD_PREFIX}{sha256}")
+/// The ledger holds an entry for the file, but it does not read. The caller
+/// names the command that removes it, as its profile runs it.
+pub const UNREADABLE: Reason = Reason::Provider("ledger_entry_unreadable");
+
+fn name(prefix: &str, sha256: &str) -> String {
+    format!("{prefix}{sha256}")
 }
 
-pub fn load(vault: &dyn Vault, sha256: &str) -> Result<Option<Entry>, CliError> {
-    let Some(text) = vault.read(&name(sha256))? else {
+pub fn load(vault: &dyn Vault, prefix: &str, sha256: &str) -> Result<Option<Entry>, CliError> {
+    let Some(text) = vault.read(&name(prefix, sha256))? else {
         return Ok(None);
     };
     serde_json::from_str(text.expose()).map(Some).map_err(|_| {
-        CliError::Other(format!(
-            "the upload ledger's entry for this file does not read; `youtube posts forget \
-             {sha256}` removes it"
-        ))
+        CliError::Other(format!("the upload ledger's entry {sha256} does not read"))
+            .because(UNREADABLE)
     })
 }
 
-pub fn save(vault: &dyn Vault, entry: &Entry) -> Result<(), CliError> {
+pub fn save(vault: &dyn Vault, prefix: &str, entry: &Entry) -> Result<(), CliError> {
     let text = serde_json::to_string(entry)
         .map_err(|_| CliError::Other("a ledger entry did not serialize".into()))?;
-    vault.write(&name(&entry.sha256), &Secret::new(text))
+    vault.write(&name(prefix, &entry.sha256), &Secret::new(text))
 }
 
-pub fn remove(vault: &dyn Vault, sha256: &str) -> Result<bool, CliError> {
-    vault.delete(&name(sha256))
+pub fn remove(vault: &dyn Vault, prefix: &str, sha256: &str) -> Result<bool, CliError> {
+    vault.delete(&name(prefix, sha256))
 }
 
 /// Every entry, newest first. One that does not read is skipped and named
 /// in the second value.
-pub fn all(vault: &dyn Vault) -> Result<(Vec<Entry>, Vec<String>), CliError> {
+pub fn all(vault: &dyn Vault, prefix: &str) -> Result<(Vec<Entry>, Vec<String>), CliError> {
     let mut out = Vec::new();
     let mut bad = Vec::new();
     for n in vault.names()? {
-        let Some(sha) = n.strip_prefix(UPLOAD_PREFIX) else {
+        let Some(sha) = n.strip_prefix(prefix) else {
             continue;
         };
-        match load(vault, sha) {
+        match load(vault, prefix, sha) {
             Ok(Some(e)) => out.push(e),
             Ok(None) => {}
             Err(_) => bad.push(sha.to_string()),
@@ -128,18 +134,23 @@ mod tests {
             started_at: at.into(),
             finished_at: None,
         };
-        save(&v, &e("aa", "2026-01-01T00:00:00Z")).unwrap();
-        save(&v, &e("bb", "2026-01-02T00:00:00Z")).unwrap();
-        v.write("upload/cc", &Secret::new("{nope")).unwrap();
-        v.write("signin", &Secret::new("{}")).unwrap();
-        let (all, bad) = all(&v).unwrap();
+        let p = "work/upload/";
+        save(&v, p, &e("aa", "2026-01-01T00:00:00Z")).unwrap();
+        save(&v, p, &e("bb", "2026-01-02T00:00:00Z")).unwrap();
+        v.write("work/upload/cc", &Secret::new("{nope")).unwrap();
+        v.write("work/signin", &Secret::new("{}")).unwrap();
+        // Another profile's ledger, and the earlier one, are not this one's.
+        save(&v, "home/upload/", &e("dd", "2026-01-03T00:00:00Z")).unwrap();
+        save(&v, "upload/", &e("ee", "2026-01-04T00:00:00Z")).unwrap();
+        let (all, bad) = all(&v, p).unwrap();
         assert_eq!(
             all.iter().map(|e| e.sha256.as_str()).collect::<Vec<_>>(),
             ["bb", "aa"]
         );
         assert_eq!(bad, ["cc"]);
-        assert!(remove(&v, "aa").unwrap());
-        assert!(load(&v, "aa").unwrap().is_none());
+        assert!(remove(&v, p, "aa").unwrap());
+        assert!(load(&v, p, "aa").unwrap().is_none());
+        assert!(load(&v, "upload/", "ee").unwrap().is_some());
     }
 
     #[test]

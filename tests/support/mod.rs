@@ -12,13 +12,14 @@ use std::sync::Arc;
 
 use pk_cli_auth::oauth::{TokenResponse, TokenSet};
 use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_config::profile::ProfileName;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::transport::{HttpRequest, HttpResponse, Transport};
 use pk_cli_core::{CliError, CommonArgs};
 use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
-use youtube::commands::Ctx;
+use youtube::commands::{Ctx, ProfileUse};
 use youtube::config::{Channel, Config};
 use youtube::vault::{self, MemoryVault, Vault};
 
@@ -26,6 +27,10 @@ pub const BASE: &str = "http://127.0.0.1:9";
 pub const CHANNEL: &str = "UCtestchannel00000000001";
 pub const UPLOADS: &str = "UUtestchannel00000000001";
 pub const CLIENT_ID: &str = "000-test.apps.googleusercontent.com";
+/// The profile every test context acts as, and its vault entries.
+pub const TEST_PROFILE: &str = "work";
+pub const SIGNIN: &str = "work/signin";
+pub const UPLOADS_PREFIX: &str = "work/upload/";
 
 pub fn fixture(name: &str) -> Value {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -468,7 +473,9 @@ pub fn temp_dir() -> PathBuf {
 /// in-memory vault, waits that return at once, and 256 KiB pieces.
 pub fn ctx(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
     let vault = Arc::new(MemoryVault::default());
-    let store = ConfigStore::new("youtube").with_override(Some(dir.join("config.json")));
+    let store = ConfigStore::new("youtube")
+        .with_override(Some(dir.join("config.json")))
+        .with_lock_dir(dir);
     let cfg = Config {
         client_id: Some(CLIENT_ID.into()),
         api_base: Some(format!("{BASE}/youtube/v3")),
@@ -479,11 +486,15 @@ pub fn ctx(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
         time_zone: Some("Asia/Tokyo".into()),
         ..Config::default()
     };
+    let mut cfg = cfg;
+    cfg.profiles.add(ProfileName::parse(TEST_PROFILE).unwrap());
     store.save(&cfg).unwrap();
+    let profile = ProfileUse::of(&cfg.profiles, ProfileName::parse(TEST_PROFILE).unwrap());
     vault
         .write(vault::CLIENT_SECRET, &Secret::new("test-client-secret"))
         .unwrap();
     let ctx = Ctx {
+        profile: Some(profile),
         common: CommonArgs {
             json: true,
             quiet: true,
@@ -505,15 +516,13 @@ pub fn signed_in(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
     let (ctx, vault) = ctx(dir);
     let answer = TokenResponse::parse(&fixture("token.json").to_string()).unwrap();
     let tokens = TokenSet::from_response(answer, youtube::session::now(), None);
-    vault::save_tokens(vault.as_ref(), &tokens).unwrap();
-    ctx.update_config(|c| {
-        c.channel = Some(Channel {
-            id: CHANNEL.into(),
-            title: "Test Channel".into(),
-            uploads: UPLOADS.into(),
-            scopes: vec!["youtube.upload".into(), "youtube.force-ssl".into()],
-        })
-    })
+    vault::save_tokens(vault.as_ref(), SIGNIN, &tokens).unwrap();
+    ctx.set_channel(Some(Channel {
+        id: CHANNEL.into(),
+        title: "Test Channel".into(),
+        uploads: UPLOADS.into(),
+        scopes: vec!["youtube.upload".into(), "youtube.force-ssl".into()],
+    }))
     .unwrap();
     (ctx, vault)
 }
@@ -525,4 +534,69 @@ pub fn video_file(dir: &Path, name: &str, len: usize) -> PathBuf {
     let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
     std::fs::write(&p, bytes).unwrap();
     p
+}
+
+/// The stand-in, with something another command does while a request is on
+/// its way: `during` runs before each request is answered.
+pub struct Meanwhile<F: Fn(&HttpRequest)> {
+    pub google: FakeGoogle,
+    pub during: F,
+}
+
+impl<F: Fn(&HttpRequest)> Transport for Meanwhile<F> {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, CliError> {
+        (self.during)(&request);
+        self.google.send(request).await
+    }
+}
+
+/// A vault in which another command writes `entry` again right after this
+/// one deletes it.
+pub struct SignedInAgain {
+    pub inner: Arc<MemoryVault>,
+    pub entry: &'static str,
+}
+
+impl Vault for SignedInAgain {
+    fn read(&self, name: &str) -> Result<Option<Secret>, CliError> {
+        self.inner.read(name)
+    }
+    fn write(&self, name: &str, value: &Secret) -> Result<(), CliError> {
+        self.inner.write(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<bool, CliError> {
+        let removed = self.inner.delete(name)?;
+        if name == self.entry {
+            self.inner.write(name, &Secret::new("signed in again"))?;
+        }
+        Ok(removed)
+    }
+    fn names(&self) -> Result<Vec<String>, CliError> {
+        self.inner.names()
+    }
+    fn contains(&self, name: &str) -> Result<bool, CliError> {
+        self.inner.contains(name)
+    }
+    fn count(&self) -> Result<usize, CliError> {
+        self.inner.count()
+    }
+    fn clear_if_empty(&self) -> Result<bool, CliError> {
+        self.inner.clear_if_empty()
+    }
+    fn place(&self) -> String {
+        self.inner.place()
+    }
+    fn rename_profile(&self, from: &str, to: &str) -> Result<vault::ProfileMove, CliError> {
+        self.inner.rename_profile(from, to)
+    }
+    fn remove_profile(&self, name: &str) -> Result<vault::ProfileMove, CliError> {
+        self.inner.remove_profile(name)
+    }
+}
+
+/// The test's config file, as another command opens it.
+pub fn store(dir: &Path) -> ConfigStore {
+    ConfigStore::new("youtube")
+        .with_override(Some(dir.join("config.json")))
+        .with_lock_dir(dir)
 }

@@ -7,12 +7,15 @@ pub mod channel;
 pub mod comments;
 pub mod config;
 pub mod posts;
+pub mod profiles;
 pub mod quota;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use pk_cli_auth::profile::Slot;
 use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_config::profile::{ProfileArg, ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::transport::Transport;
 use pk_cli_core::{CliError, CommonArgs, Reason};
@@ -34,8 +37,56 @@ pub const KEYCHAIN_SERVICE_ENV: &str = "YOUTUBE_KEYCHAIN_SERVICE";
 /// Opens a sign-in address; whether something was launched.
 pub type Opener = Box<dyn Fn(&str) -> bool>;
 
+/// The profile a command acts on (`--profile`), and where what it keeps is
+/// in the vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileUse {
+    pub name: ProfileName,
+    /// The vault entry holding its sign-in.
+    pub signin: String,
+    /// The prefix of its upload ledger's vault entries.
+    pub uploads: String,
+}
+
+impl ProfileUse {
+    /// Where `name` keeps its sign-in and ledger. youtube kept its earlier
+    /// sign-in in the vault, not in a Keychain item of its own, so the slot
+    /// of the profile that adopted it names a vault entry ([`vault::SIGNIN`],
+    /// with the earlier ledger beside it); every other profile's entries are
+    /// `<name>/signin` and `<name>/upload/…`.
+    pub fn of(profiles: &Profiles, name: ProfileName) -> Self {
+        match Slot::of(profiles, &name, "signin") {
+            Slot::Keychain(entry) => ProfileUse {
+                signin: entry,
+                uploads: vault::UPLOAD_PREFIX.to_string(),
+                name,
+            },
+            Slot::Vault(entry) => ProfileUse {
+                signin: entry,
+                uploads: format!("{name}/{}", vault::UPLOAD_PREFIX),
+                name,
+            },
+        }
+    }
+
+    /// `command` as this profile runs it (`youtube --profile work posts
+    /// list`). Every command the CLI prints for the person to run goes
+    /// through this, since one without `--profile` exits 2.
+    pub fn command(&self, command: &str) -> String {
+        format!("{BIN} --profile {} {command}", self.name)
+    }
+
+    /// The sign-in command for this profile, for remedies.
+    pub fn login(&self) -> String {
+        self.command("auth login")
+    }
+}
+
 pub struct Ctx {
     pub common: CommonArgs,
+    /// The profile the command acts on, once [`Ctx::require`] found it;
+    /// `None` for the commands that touch no account.
+    pub profile: Option<ProfileUse>,
     pub store: ConfigStore,
     pub vault: Arc<dyn Vault>,
     /// The real vault, for `auth key`; `None` in memory.
@@ -78,6 +129,7 @@ impl Ctx {
         let vault = Arc::new(vault);
         Ok(Ctx {
             common,
+            profile: None,
             store,
             vault: vault.clone(),
             shared: Some(vault),
@@ -96,16 +148,70 @@ impl Ctx {
         self.common.json
     }
 
+    /// The profile `--profile` names, which must be configured: the first
+    /// thing every account command does, before the Keychain or the
+    /// network. Without `--profile` it is exit 2 listing the profiles.
+    pub fn require(&mut self, arg: &ProfileArg) -> Result<&ProfileUse, CliError> {
+        let cfg = self.config()?;
+        let name = arg.require(&cfg.profiles, BIN)?;
+        Ok(self.profile.insert(ProfileUse::of(&cfg.profiles, name)))
+    }
+
+    /// The profile this command acts on.
+    pub fn profile(&self) -> Result<&ProfileUse, CliError> {
+        self.profile.as_ref().ok_or_else(|| {
+            CliError::Other("internal: an account command ran without its profile".into())
+        })
+    }
+
     pub fn config(&self) -> Result<Config, CliError> {
         let cfg: Config = self.store.load()?;
         cfg.warn_ignored();
         Ok(cfg)
     }
 
-    pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> Result<(), CliError> {
-        let mut cfg = self.config()?;
-        change(&mut cfg);
-        self.store.save(&cfg)
+    /// Change the config under its lock ([`crate::config::update`]).
+    pub fn update_config<R>(
+        &self,
+        change: impl FnOnce(&mut Config) -> Result<R, CliError>,
+    ) -> Result<R, CliError> {
+        crate::config::update(&self.store, |cfg| {
+            cfg.warn_ignored();
+            change(cfg)
+        })
+    }
+
+    /// Change this command's profile in the config, after work done for it
+    /// at Google or in the vault. Another command may have removed, renamed
+    /// or adopted the profile meanwhile, which would put the change on the
+    /// wrong sign-in: that is refused, and the config is left as it is.
+    pub fn update_profile<R>(
+        &self,
+        change: impl FnOnce(&mut Config, &ProfileUse) -> Result<R, CliError>,
+    ) -> Result<R, CliError> {
+        self.update_config(|cfg| {
+            let prof = self.unchanged(cfg)?;
+            change(cfg, prof)
+        })
+    }
+
+    /// This command's profile, when `cfg`, read again, still holds it as it
+    /// was: there, and with the same sign-in.
+    pub fn unchanged(&self, cfg: &Config) -> Result<&ProfileUse, CliError> {
+        let prof = self.profile()?;
+        if !cfg.profiles.contains(&prof.name)
+            || ProfileUse::of(&cfg.profiles, prof.name.clone()) != *prof
+        {
+            return Err(CliError::Other(format!(
+                "profile `{}` was removed or renamed while this command ran; the config is \
+                     left as it is",
+                prof.name
+            ))
+            .with_remedy(format!(
+                "`{BIN} profiles list` names the profiles; run the command again with one"
+            )));
+        }
+        Ok(prof)
     }
 
     pub fn note(&self, msg: impl AsRef<str>) {
@@ -141,24 +247,34 @@ impl Ctx {
         })
     }
 
-    /// The signed-in channel, from the config: no Keychain read, so a
-    /// signed-out run stops here.
+    /// The profile's signed-in channel, from the config: no Keychain read,
+    /// so a signed-out run stops here.
     pub fn channel(&self) -> Result<Channel, CliError> {
-        self.config()?.channel.ok_or_else(|| {
-            CliError::Auth("not signed in".into())
+        let prof = self.profile()?;
+        self.config()?.channel_of(&prof.name)?.ok_or_else(|| {
+            CliError::Auth(format!("profile `{}` is not signed in", prof.name))
                 .because(Reason::NoCredential)
-                .with_remedy(format!("`{BIN} auth login`"))
+                .with_remedy(format!("`{}`", prof.login()))
         })
     }
 
-    /// A session over `t`, its tokens read from the vault.
+    /// Record (or forget) the profile's channel in the config.
+    pub fn set_channel(&self, channel: Option<Channel>) -> Result<(), CliError> {
+        self.update_profile(|cfg, prof| cfg.set_channel_of(&prof.name, channel))
+    }
+
+    /// A session over `t`, the profile's tokens read from the vault.
     pub fn session<'a, T: Transport>(&'a self, t: &'a T) -> Result<Session<'a, T>, CliError> {
+        let prof = self.profile()?;
         let cfg = self.config()?;
         let client = self.client(&cfg)?;
-        let tokens = vault::load_tokens(self.vault.as_ref())?.ok_or_else(|| {
-            CliError::Auth("the sign-in is not stored".into())
-                .because(Reason::NoCredential)
-                .with_remedy(format!("`{BIN} auth login`"))
+        let tokens = vault::load_tokens(self.vault.as_ref(), &prof.signin)?.ok_or_else(|| {
+            CliError::Auth(format!(
+                "the sign-in of profile `{}` is not stored",
+                prof.name
+            ))
+            .because(Reason::NoCredential)
+            .with_remedy(format!("`{}`", prof.login()))
         })?;
         let mut s = Session::new(
             t,
@@ -167,6 +283,7 @@ impl Ctx {
             client,
             cfg.api_base().to_string(),
             cfg.upload_base().to_string(),
+            prof.clone(),
             tokens,
         );
         s.sleep = self.sleep;

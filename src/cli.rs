@@ -4,17 +4,28 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
+use pk_cli_config::profile::command::ProfilesCommand;
+use pk_cli_config::profile::ProfileArg;
 use pk_cli_core::CommonArgs;
 use pk_cli_selfupdate::SelfUpdateArgs;
 
 /// Post videos to your own YouTube channel, list them with their counts,
 /// and answer comments, through the YouTube Data API v3. Unofficial; not
 /// affiliated with or endorsed by YouTube or Google.
+///
+/// Every command that touches a channel takes `--profile <NAME>` (one
+/// channel per profile; `youtube profiles list` names them). There is no
+/// default profile.
 #[derive(Parser, Debug)]
 #[command(name = "youtube", version, long_version = pk_cli_core::version!(), about, long_about = None)]
 pub struct Cli {
     #[command(flatten)]
     pub common: CommonArgs,
+
+    /// `--profile <NAME>`: the channel a command acts on. Required by every
+    /// command that touches a channel or its sign-in; there is no default.
+    #[command(flatten)]
+    pub profile: ProfileArg,
 
     /// Config file location (default ~/.config/youtube/config.json).
     #[arg(long, global = true, value_name = "PATH", env = "YOUTUBE_CONFIG")]
@@ -30,6 +41,10 @@ pub enum Command {
     /// client, and the stored sign-in.
     #[command(subcommand)]
     Auth(AuthCmd),
+    /// The profiles (one channel each) this install keeps: list, add,
+    /// rename, remove, adopt. Needs no --profile.
+    #[command(subcommand)]
+    Profiles(ProfilesCommand),
     /// The signed-in channel: its id, handle, address, description,
     /// keywords and counts (channel/v1), 1 unit; `channel set` changes the
     /// description and keywords.
@@ -53,10 +68,11 @@ pub enum Command {
     /// (quota/v1). Makes no request.
     Quota,
     /// One request to the YouTube Data API as the signed-in channel:
-    /// `youtube api GET 'channels?part=snippet&mine=true'`. A method other
-    /// than GET asks first unless --force.
+    /// `youtube --profile <NAME> api GET 'channels?part=snippet&mine=true'`.
+    /// A method other than GET asks first unless --force.
     Api(ApiArgs),
-    /// Non-secret settings: the OAuth client id and defaults for new posts.
+    /// Non-secret settings: the OAuth client id and defaults for new posts,
+    /// shared by every profile. Needs no --profile.
     #[command(subcommand)]
     Config(ConfigCmd),
     /// Update to the latest release from GitHub.
@@ -76,11 +92,13 @@ pub enum AuthCmd {
     /// Whether a sign-in is stored and which channel it is (auth-status/v1).
     /// Reads the Keychain only with --check.
     Status(StatusArgs),
-    /// Remove the stored sign-in and revoke it at Google. --forget also
-    /// removes the OAuth client.
+    /// Remove the profile's stored sign-in and revoke it at Google. --forget
+    /// also removes the OAuth client, which every profile shares, once no
+    /// other sign-in needs it.
     Logout(LogoutArgs),
     /// Store the OAuth client: its id in the config, its secret, read from
-    /// standard input, in the Keychain vault.
+    /// standard input, in the Keychain vault. Every profile signs in through
+    /// it, so it needs no --profile.
     SetClient(SetClientArgs),
     /// Read the vault's key from the Keychain past every cache and say
     /// whether macOS had to ask (auth-key/v1). The first command to run
@@ -114,7 +132,9 @@ pub struct LogoutArgs {
     /// Keep the grant at Google: remove the sign-in from this machine only.
     #[arg(long)]
     pub keep_grant: bool,
-    /// Also remove the OAuth client (its id and secret).
+    /// Also remove the OAuth client (its id and secret) when no other sign-in
+    /// is left to need it, and the vault's Keychain key when the vault is
+    /// empty. The profile's upload ledger stays; `profiles remove` deletes it.
     #[arg(long)]
     pub forget: bool,
 }
@@ -195,7 +215,7 @@ pub struct CreateArgs {
     /// A tag; repeat it or separate tags with commas.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
-    /// The category id (`youtube categories`); default the configured
+    /// The category id (`youtube --profile <NAME> categories`); default the configured
     /// category_id, else YouTube's.
     #[arg(long, value_name = "ID")]
     pub category: Option<String>,
@@ -239,7 +259,7 @@ pub struct ChannelArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ChannelCmd {
-    /// The signed-in channel (channel/v1), as `youtube channel` shows it.
+    /// The signed-in channel (channel/v1), as `channel` alone shows it.
     /// 1 unit.
     Show,
     /// Change the channel's description, keywords or default language
@@ -377,7 +397,7 @@ impl ReplyArgs {
             [comment, text] => {
                 let post = self.post.as_deref().ok_or_else(|| {
                     CliError::Usage(
-                        "name the video: `comments reply <POST_ID> <COMMENT_ID> <TEXT>`, or \
+                        "name the video: `youtube --profile <NAME> comments reply <POST_ID> <COMMENT_ID> <TEXT>`, or \
                          --post <POST_ID>"
                             .into(),
                     )

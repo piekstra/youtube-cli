@@ -19,13 +19,15 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
         }
         ConfigCmd::Show => {
             let cfg = ctx.config()?;
-            let doc = to_json(&cfg)?;
+            let mut doc = to_json(&cfg)?;
+            if cfg.profiles.is_empty() {
+                // Kept in the file as this version's mark; nothing to show.
+                doc.as_object_mut().map(|o| o.remove("profiles"));
+            }
             output::emit(ctx.json(), "config", doc, |v| output::kv(v, 0));
         }
         ConfigCmd::Set { key, value } => {
-            let mut cfg = ctx.config()?;
-            cfg.set(key, value)?;
-            ctx.store.save(&cfg)?;
+            ctx.update_config(|cfg| cfg.set(key, value))?;
             output::emit(
                 ctx.json(),
                 "config-set",
@@ -40,9 +42,7 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
             );
         }
         ConfigCmd::Unset { key } => {
-            let mut cfg = ctx.config()?;
-            cfg.unset(key)?;
-            ctx.store.save(&cfg)?;
+            ctx.update_config(|cfg| cfg.unset(key))?;
             output::emit(ctx.json(), "config-unset", json!({"key": key}), |v| {
                 println!("{} unset", v["key"].as_str().unwrap_or_default())
             });

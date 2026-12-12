@@ -12,6 +12,7 @@ use pk_cli_core::{block_on, CliError, Reason};
 use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
+use crate::commands::ProfileUse;
 use crate::vault::{self, Vault};
 
 pub const BIN: &str = "youtube";
@@ -71,12 +72,18 @@ pub struct Session<'a, T: Transport> {
     pub client: Client,
     pub api_base: String,
     pub upload_base: String,
+    /// The profile the requests act as: a renewal reads and writes its
+    /// sign-in's vault entry.
+    pub profile: ProfileUse,
     tokens: RefCell<TokenSet>,
     /// How a wait between tries is spent; the tests pass one that returns.
     pub sleep: fn(Duration),
 }
 
 impl<'a, T: Transport> Session<'a, T> {
+    // Each is a separate piece the caller holds; a struct for them would
+    // only rename this list.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         transport: &'a T,
         vault: &'a dyn Vault,
@@ -84,6 +91,7 @@ impl<'a, T: Transport> Session<'a, T> {
         client: Client,
         api_base: String,
         upload_base: String,
+        profile: ProfileUse,
         tokens: TokenSet,
     ) -> Self {
         Session {
@@ -93,6 +101,7 @@ impl<'a, T: Transport> Session<'a, T> {
             client,
             api_base,
             upload_base,
+            profile,
             tokens: RefCell::new(tokens),
             sleep: std::thread::sleep,
         }
@@ -118,10 +127,10 @@ impl<'a, T: Transport> Session<'a, T> {
     pub fn renew(&self, refused: Option<&str>) -> Result<(), CliError> {
         let fresh = self.lock.renew(
             || {
-                vault::load_tokens(self.vault)?.ok_or_else(|| {
+                vault::load_tokens(self.vault, &self.profile.signin)?.ok_or_else(|| {
                     CliError::Auth("the sign-in was removed".into())
                         .because(Reason::NoCredential)
-                        .with_remedy(login_remedy())
+                        .with_remedy(format!("sign in again with `{}`", self.profile.login()))
                 })
             },
             |latest| match refused {
@@ -132,7 +141,7 @@ impl<'a, T: Transport> Session<'a, T> {
                 let refresh = latest.refresh_token().ok_or_else(|| {
                     CliError::Auth("the stored sign-in has no refresh token".into())
                         .because(Reason::CredentialRefused)
-                        .with_remedy(login_remedy())
+                        .with_remedy(format!("sign in again with `{}`", self.profile.login()))
                 })?;
                 let oauth = OAuthClient::new(self.transport, BIN, env!("CARGO_PKG_VERSION"));
                 let answer = block_on(oauth.token(
@@ -149,13 +158,13 @@ impl<'a, T: Transport> Session<'a, T> {
                             e.message()
                         ))
                         .because(Reason::CredentialRefused)
-                        .with_remedy(login_remedy())
+                        .with_remedy(format!("sign in again with `{}`", self.profile.login()))
                     } else {
                         e
                     }
                 })?;
                 let fresh = TokenSet::from_response(answer, now(), Some(&latest));
-                vault::save_tokens(self.vault, &fresh)?;
+                vault::save_tokens(self.vault, &self.profile.signin, &fresh)?;
                 Ok(fresh)
             },
         )?;
@@ -330,7 +339,7 @@ pub fn parse(resp: &HttpResponse) -> Result<Value, CliError> {
 }
 
 pub fn login_remedy() -> String {
-    format!("sign in again with `{BIN} auth login`")
+    format!("sign in again with `{BIN} --profile <NAME> auth login`")
 }
 
 /// YouTube's reason in an error body: `error.errors[0].reason` (the Data
@@ -381,7 +390,7 @@ pub fn youtube_error(resp: &HttpResponse) -> CliError {
             .with_remedy("the channel's daily upload limit; try again tomorrow"),
         (_, "youtubeSignupRequired") => CliError::Auth(text).because(NO_CHANNEL).with_remedy(
             "create a YouTube channel for this Google account (youtube.com, Create a \
-                 channel), then `youtube auth login` again",
+                 channel), then `youtube --profile <NAME> auth login` again",
         ),
         (
             _,
@@ -389,7 +398,8 @@ pub fn youtube_error(resp: &HttpResponse) -> CliError {
         ) => CliError::Auth(text)
             .because(MISSING_SCOPE)
             .with_remedy(format!(
-                "sign in again with `{BIN} auth login` and allow everything on Google's page"
+                "sign in again with `{BIN} --profile <NAME> auth login` and allow everything on \
+                 Google's page"
             )),
         (_, "commentsDisabled") => CliError::Upstream(text).because(COMMENTS_DISABLED),
         (401, _) => CliError::Auth(text)

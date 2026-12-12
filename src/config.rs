@@ -3,9 +3,17 @@
 //! The OAuth client id is configuration, never code: the owner registers a
 //! Desktop OAuth client in their own Google Cloud project (README, "Owner
 //! steps"). Its secret is kept in the vault (`auth set-client`), never here.
-//! The signed-in channel's id, title and uploads playlist are kept here after
-//! `auth login`, so reads need no extra call to find them.
+//! The client and the defaults for new posts serve every profile.
+//!
+//! Each profile (`profiles`, one channel each) keeps its signed-in channel's
+//! id, title and uploads playlist in its settings after `auth login`, so
+//! reads need no extra call to find them. The top-level `channel` is where
+//! the CLI kept it before profiles; the profile that adopted that sign-in
+//! reads it until its next `auth login` moves it into its settings.
 
+use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_config::ConfigStore;
+use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
 
@@ -17,15 +25,22 @@ pub struct Config {
     /// The Desktop OAuth client id from the owner's Google Cloud project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// The signed-in channel, recorded by `auth login`.
+    /// The channel signed in before profiles existed. Read only for the
+    /// profile that adopted that sign-in (`profiles adopt`); a profile's
+    /// channel is in its settings ([`ProfileSettings`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<Channel>,
+    /// The profiles, one channel each; every account command names one with
+    /// `--profile`. Written even when empty: a file without this key is one
+    /// youtube 0.1 wrote ([`update`]).
+    #[serde(default)]
+    pub profiles: Profiles,
     /// What `posts create` declares about the audience when neither
     /// `--made-for-kids` nor `--not-made-for-kids` is given. Unset: not
     /// made for kids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_for_kids: Option<bool>,
-    /// The category `posts create` files a video under (`youtube categories`
+    /// The category `posts create` files a video under (`categories`
     /// lists them). Unset: YouTube's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_id: Option<String>,
@@ -53,6 +68,14 @@ pub struct Config {
     pub revoke_url: Option<String>,
 }
 
+/// What a profile keeps in the config.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSettings {
+    /// The channel its sign-in acts as, recorded by `auth login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
+}
+
 /// The channel a sign-in acts as. No token, no email.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
@@ -66,6 +89,34 @@ pub struct Channel {
 }
 
 impl Config {
+    /// The channel `name` acts as: its settings' channel, else, for the
+    /// profile that adopted the earlier sign-in, the top-level one.
+    pub fn channel_of(&self, name: &ProfileName) -> Result<Option<Channel>, CliError> {
+        let settings: ProfileSettings = self.profiles.settings(name)?;
+        Ok(settings.channel.or_else(|| {
+            self.profiles
+                .legacy_credential(name)
+                .and_then(|_| self.channel.clone())
+        }))
+    }
+
+    /// Record (or, with `None`, forget) the channel `name` acts as. For the
+    /// adopted profile this also drops the top-level channel, so its
+    /// settings are where it is kept from then on.
+    pub fn set_channel_of(
+        &mut self,
+        name: &ProfileName,
+        channel: Option<Channel>,
+    ) -> Result<(), CliError> {
+        let mut settings: ProfileSettings = self.profiles.settings(name)?;
+        settings.channel = channel;
+        self.profiles.set_settings(name, &settings)?;
+        if self.profiles.legacy_credential(name).is_some() {
+            self.channel = None;
+        }
+        Ok(())
+    }
+
     // An override outside `endpoint_allowed` (a config edited by hand) is
     // ignored, and `warn_ignored` says so: the token goes only to Google or
     // to this machine.
@@ -155,7 +206,9 @@ impl Config {
             "category_id" => {
                 if !value.chars().all(|c| c.is_ascii_digit()) || value.len() > 4 {
                     return Err(CliError::Usage(
-                        "a category id is a number (`youtube categories` lists them)".into(),
+                        "a category id is a number (`youtube --profile <NAME> categories` \
+                         lists them)"
+                            .into(),
                     ));
                 }
                 self.category_id = Some(value.into());
@@ -237,6 +290,83 @@ impl Config {
             None => Ok(jiff::tz::TimeZone::system()),
         }
     }
+}
+
+/// The copy of the config as youtube 0.1 last wrote it:
+/// `config.json.pre-profiles`.
+pub const PRE_PROFILES_SUFFIX: &str = "pre-profiles";
+
+/// Change the config: the one way youtube writes it. `change` sees the file
+/// as it is now, under the store's lock, so two commands at once both land
+/// (`ConfigStore::update`). Keep it short: Google, the Keychain and a prompt
+/// come before it, and it checks again what they relied on.
+///
+/// A write that replaces a file youtube 0.1 wrote (it has no `profiles` key,
+/// which this version always writes) first copies that file to
+/// `config.json.pre-profiles`, the way back to 0.1. After going back and
+/// upgrading again, that replaces the earlier copy: the copy is always what
+/// 0.1 wrote last, and never a file this version wrote.
+pub fn update<R>(
+    store: &ConfigStore,
+    change: impl FnOnce(&mut Config) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    store.update(|cfg: &mut Config| {
+        let result = change(cfg)?;
+        keep_pre_profiles(store)?;
+        Ok(result)
+    })
+}
+
+/// [`update`] for a change that may remove what the copy is for: the adopted
+/// profile's sign-in, or the OAuth client. The copy names the channel and the
+/// client, so it goes too rather than outlive them. `change` answers whether
+/// it did, beside its own result; a change that did not leaves the copy, the
+/// way back to 0.1. Run again after a failure, this removes a copy left
+/// behind.
+pub fn update_dropping_copy<R>(
+    store: &ConfigStore,
+    change: impl FnOnce(&mut Config) -> Result<(bool, R), CliError>,
+) -> Result<R, CliError> {
+    let (drop_copy, result) = update(store, change)?;
+    if !drop_copy {
+        return Ok(result);
+    }
+    let copy = pre_profiles_path(store)?;
+    match std::fs::remove_file(&copy) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CliError::Other(format!(
+            "the earlier config's copy could not be removed: {}: {e}",
+            copy.display()
+        ))
+        .with_remedy("delete that file; it names the channel and the OAuth client id")),
+        _ => Ok(result),
+    }
+}
+
+fn pre_profiles_path(store: &ConfigStore) -> Result<std::path::PathBuf, CliError> {
+    let mut name = store.path()?.into_os_string();
+    name.push(format!(".{PRE_PROFILES_SUFFIX}"));
+    Ok(name.into())
+}
+
+/// Copy the config file, not yet written, to `config.json.pre-profiles` when
+/// youtube 0.1 wrote it, replacing an earlier copy. If the write then fails,
+/// the file is still 0.1's, and the next run copies it again.
+fn keep_pre_profiles(store: &ConfigStore) -> Result<(), CliError> {
+    let path = store.path()?;
+    let copy = pre_profiles_path(store)?;
+    let failed =
+        |e: std::io::Error| CliError::Other(format!("keeping a copy at {}: {e}", copy.display()));
+    let bytes = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        read => read.map_err(failed)?,
+    };
+    let file: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| failed(std::io::Error::other(e)))?;
+    if file.get("profiles").is_some() {
+        return Ok(());
+    }
+    // Owner-only, and whole or not at all: a torn copy is no way back.
+    private_file::write(&copy, &bytes, Replace::Always).map_err(failed)
 }
 
 /// Google's hosts an override may name.
@@ -324,6 +454,157 @@ mod tests {
         c.set("api_base", "http://127.0.0.1:9/").unwrap();
         assert_eq!(c.api_base(), "http://127.0.0.1:9");
         assert_eq!(c.set("nope", "x").unwrap_err().exit_code(), 2);
+    }
+
+    fn channel(id: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            title: "Test Channel".into(),
+            uploads: format!("UU{id}"),
+            scopes: vec![],
+        }
+    }
+
+    #[test]
+    fn a_profile_reads_its_own_channel_and_the_adopted_one_the_earlier() {
+        let name = |s: &str| ProfileName::parse(s).unwrap();
+        let mut c = Config {
+            channel: Some(channel("earlier")),
+            ..Config::default()
+        };
+        c.profiles.add(name("home"));
+        c.profiles.adopt_legacy(name("work"), "signin").unwrap();
+        // A profile added since does not see the earlier channel.
+        assert_eq!(c.channel_of(&name("home")).unwrap(), None);
+        assert_eq!(c.channel_of(&name("work")).unwrap().unwrap().id, "earlier");
+        c.set_channel_of(&name("home"), Some(channel("h"))).unwrap();
+        assert_eq!(c.channel_of(&name("home")).unwrap().unwrap().id, "h");
+        assert!(c.channel.is_some());
+        // A sign-in of the adopted profile moves its channel into its
+        // settings, keeping the pointer to its credential.
+        c.set_channel_of(&name("work"), Some(channel("w"))).unwrap();
+        assert!(c.channel.is_none());
+        assert_eq!(c.channel_of(&name("work")).unwrap().unwrap().id, "w");
+        assert_eq!(c.profiles.legacy_credential(&name("work")), Some("signin"));
+        c.set_channel_of(&name("work"), None).unwrap();
+        assert_eq!(c.channel_of(&name("work")).unwrap(), None);
+    }
+
+    /// The config as youtube 0.1 writes it: no `profiles` key.
+    fn written_by_0_1(path: &std::path::Path, id: &str, zone: &str) -> Vec<u8> {
+        let file = serde_json::json!({"channel": channel(id), "time_zone": zone});
+        let bytes = serde_json::to_vec_pretty(&file).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn the_copy_is_what_the_earlier_version_wrote_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = ConfigStore::new("youtube")
+            .with_override(Some(path.clone()))
+            .with_lock_dir(dir.path());
+        let copy = dir.path().join("config.json.pre-profiles");
+        let work = ProfileName::parse("work").unwrap();
+        let adopt = || update(&store, |c| c.profiles.adopt_legacy(work.clone(), "signin"));
+        let sign_in = |id| update(&store, |c| c.set_channel_of(&work, Some(channel(id))));
+
+        let first = written_by_0_1(&path, "earlier", "Asia/Tokyo");
+        // A change that fails writes neither the config nor the copy.
+        let refused: Result<(), _> = update(&store, |_| Err(CliError::Other("refused".into())));
+        assert!(refused.is_err() && !copy.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+
+        // Upgraded: the first write keeps the file, and later ones, over a
+        // file this version wrote, leave the copy as it is.
+        adopt().unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        sign_in("w").unwrap();
+        assert!(store.load::<Config>().unwrap().channel.is_none());
+        assert_eq!(std::fs::read(&copy).unwrap(), first);
+
+        // Gone back, changed there, upgraded again: the newer state.
+        std::fs::copy(&copy, &path).unwrap();
+        let second = written_by_0_1(&path, "other", "Europe/Paris");
+        adopt().unwrap();
+        sign_in("again").unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), second);
+
+        // Every profile removed: the file is still this version's.
+        for _ in 0..2 {
+            update(&store, |c| Ok(c.profiles.remove(&work))).unwrap();
+        }
+        assert!(store.load::<Config>().unwrap().profiles.is_empty());
+        assert_eq!(std::fs::read(&copy).unwrap(), second);
+
+        // Gone with the client or the profile it would go back to, and not
+        // made again.
+        update_dropping_copy(&store, |_| Ok((false, ()))).unwrap();
+        assert!(copy.exists());
+        update_dropping_copy(&store, |_| Ok((true, ()))).unwrap();
+        assert!(!copy.exists());
+        update(&store, |c| c.set("time_zone", "Asia/Tokyo")).unwrap();
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn a_write_that_fails_after_the_copy_keeps_the_earlier_file_to_copy_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = ConfigStore::new("youtube")
+            .with_override(Some(path.clone()))
+            .with_lock_dir(dir.path());
+        let copy = dir.path().join("config.json.pre-profiles");
+        let old = written_by_0_1(&path, "earlier", "Asia/Tokyo");
+        // The copy is taken, and then the write does not happen.
+        let failed: Result<(), CliError> = store.update(|_: &mut Config| {
+            keep_pre_profiles(&store)?;
+            Err(CliError::Other("injected failure".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&copy).unwrap(), old);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        for zone in ["Europe/Paris", "Asia/Seoul"] {
+            update(&store, |c| c.set("time_zone", zone)).unwrap();
+            assert_eq!(std::fs::read(&copy).unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn changes_made_at_once_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || {
+            ConfigStore::new("youtube")
+                .with_override(Some(dir.path().join("config.json")))
+                .with_lock_dir(dir.path())
+        };
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (store, start) = (store(), &start);
+                scope.spawn(move || {
+                    let name = ProfileName::parse(&format!("p{i}")).unwrap();
+                    start.wait();
+                    update(&store, |c| {
+                        c.profiles.add(name.clone());
+                        c.set_channel_of(&name, Some(channel(&format!("c{i}"))))
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let c: Config = store().load().unwrap();
+        for i in 0..8 {
+            let name = ProfileName::parse(&format!("p{i}")).unwrap();
+            assert_eq!(c.channel_of(&name).unwrap().unwrap().id, format!("c{i}"));
+        }
     }
 
     #[test]

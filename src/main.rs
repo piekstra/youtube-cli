@@ -3,7 +3,7 @@ use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{output, CliError};
 use pk_cli_selfupdate::Updater;
 
-use youtube::cli::{AccountsCmd, Cli, Command};
+use youtube::cli::{AccountsCmd, AuthCmd, Cli, Command};
 use youtube::commands::{self, transport, Ctx, BIN, REPO};
 
 fn main() {
@@ -28,10 +28,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 AuthInfo {
                     required: true,
                     method: "browser-session".into(),
-                    login_hint: Some(format!("{BIN} auth login")),
+                    login_hint: Some(format!("{BIN} --profile <NAME> auth login")),
                 },
                 &[
                     "auth",
+                    "profiles",
                     "channel",
                     "accounts",
                     "posts",
@@ -59,7 +60,27 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Quota => return commands::quota::run(cli.common.json),
         _ => {}
     }
-    let ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone())?;
+    let mut ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone())?;
+    // Commands that touch no channel: profiles, the shared OAuth client and
+    // the shared settings.
+    match &cli.command {
+        Command::Profiles(cmd) => {
+            let note = |m: &str| eprintln!("{m}");
+            let host = commands::profiles::Host {
+                store: &ctx.store,
+                vault: ctx.vault.as_ref(),
+                lock: &ctx.lock,
+                note: &note,
+            };
+            return commands::profiles::run(cmd, &host, &cli.common);
+        }
+        Command::Auth(cmd @ AuthCmd::SetClient(_)) => return commands::auth::run(&ctx, cmd),
+        Command::Config(cmd) => return commands::config::run(&ctx, cmd),
+        _ => {}
+    }
+    // Every other command acts on one channel: `--profile` first, before
+    // the Keychain or the network.
+    ctx.require(&cli.profile)?;
     match &cli.command {
         Command::Auth(cmd) => commands::auth::run(&ctx, cmd),
         Command::Channel(a) => commands::channel::run(&ctx, a, &transport()?),
@@ -68,9 +89,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Comments(cmd) => commands::comments::run(&ctx, cmd),
         Command::Categories(a) => commands::channel::categories(&ctx, a, &transport()?),
         Command::Api(a) => commands::api::run(&ctx, a, &transport()?),
-        Command::Config(cmd) => commands::config::run(&ctx, cmd),
-        Command::SelfUpdate(_) | Command::Completions { .. } | Command::Info | Command::Quota => {
-            Ok(())
-        }
+        Command::Config(_)
+        | Command::Profiles(_)
+        | Command::SelfUpdate(_)
+        | Command::Completions { .. }
+        | Command::Info
+        | Command::Quota => Ok(()),
     }
 }

@@ -11,8 +11,13 @@ on this repository. Please do not open a public issue.
   logged, written anywhere else, or passed in argv. The client secret
   arrives on stdin (`auth set-client --json-stdin` or `--stdin`).
 - **The refresh token** keeps a sign-in usable until the owner removes the
-  app's access at myaccount.google.com/connections, or `youtube auth logout`
+  app's access at myaccount.google.com/connections, or `youtube --profile <NAME> auth logout`
   revokes it at Google and deletes it.
+- **The settings file** (`config.json`) and its one copy from before
+  profiles (`config.json.pre-profiles`) are owner-only and hold no secret,
+  but name the channel and the OAuth client id. `auth logout --forget` of the
+  adopted profile, or one that removes the OAuth client, deletes the copy,
+  and so does `profiles remove` of the adopted profile.
 - **Tokens go only to Google**, over https. The endpoint overrides
   (`api_base`, `upload_base`, `token_url`, `authorize_url`, `revoke_url`,
   for tests) accept only Google's own hosts or this machine, and one edited

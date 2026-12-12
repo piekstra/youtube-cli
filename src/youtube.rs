@@ -80,7 +80,7 @@ pub fn my_channel_item<T: Transport>(s: &Session<'_, T>) -> Result<Value, CliErr
                 .because(NO_CHANNEL)
                 .with_remedy(
                     "create a channel for the account (youtube.com, Create a channel), or sign \
-                     in as the account that owns the channel: `youtube auth login`",
+                     in as the account that owns the channel: `youtube --profile <NAME> auth login`",
                 )
         })
 }
