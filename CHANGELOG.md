@@ -28,16 +28,6 @@ shared by every profile.
   `adopt` finds the sign-in by its vault file without reading the Keychain,
   so it raises no dialog, and nothing is moved: the sign-in, its upload
   ledger and its recorded channel stay as they were.
-- **Going back to 0.1.x.** `adopt` changes nothing 0.1.x reads, so until
-  the adopted profile's first `auth login`, `auth logout` or `profiles
-  remove`, 0.1.x still works as before. That first write moves the channel
-  from the config's top level into the profile (or removes it), and first
-  copies the config as it was to `config.json.pre-profiles` beside it,
-  once. To go back, install 0.1.x and restore that copy over
-  `config.json`. Without the copy, 0.1.x finds the sign-in but no channel,
-  and asks for `auth login` again. 0.1.x does not know `profiles`: its
-  next write to the config drops them, and the sign-ins of profiles added
-  since stay in the vault, unreachable from 0.1.x.
 - New: `profiles list|add|rename|remove|adopt` (`profile-list/v1`,
   `profile-change/v1`), from cli-common. A profile added since keeps its
   sign-in and upload ledger in the vault under its name, and its channel in
@@ -49,3 +39,16 @@ shared by every profile.
 - `auth status`, `auth login` and `auth logout` add `profile` to their
   documents. Sign-in remedies name `youtube --profile <NAME> auth login`.
 - cli-common v0.46.0 to v0.49.0.
+
+### Rolling back to 0.1.x
+
+`adopt` changes nothing 0.1.x reads, so until
+the adopted profile's first `auth login`, `auth logout` or `profiles
+remove`, 0.1.x still works as before. That first write moves the channel
+from the config's top level into the profile (or removes it), and first
+copies the config as it was to `config.json.pre-profiles` beside it,
+once. To go back, install 0.1.x and restore that copy over
+`config.json`. Without the copy, 0.1.x finds the sign-in but no channel,
+and asks for `auth login` again. 0.1.x does not know `profiles`: its
+next write to the config drops them, and the sign-ins of profiles added
+since stay in the vault, unreachable from 0.1.x.

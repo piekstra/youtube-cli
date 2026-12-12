@@ -254,6 +254,153 @@ mod tests {
         assert!(has(&f.vault, "work/signin") && has(&f.vault, vault::CLIENT_SECRET));
     }
 
+    /// A vault that fails once: on the delete of one entry, or on the
+    /// first profile rename.
+    struct Flaky {
+        inner: MemoryVault,
+        fail_delete: std::sync::Mutex<Option<String>>,
+        fail_rename: std::sync::atomic::AtomicBool,
+    }
+
+    impl Flaky {
+        fn new() -> Self {
+            Flaky {
+                inner: MemoryVault::default(),
+                fail_delete: std::sync::Mutex::new(None),
+                fail_rename: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    fn injected() -> CliError {
+        CliError::Other("injected failure".into())
+    }
+
+    impl Vault for Flaky {
+        fn read(&self, name: &str) -> Result<Option<Secret>, CliError> {
+            self.inner.read(name)
+        }
+        fn write(&self, name: &str, value: &Secret) -> Result<(), CliError> {
+            self.inner.write(name, value)
+        }
+        fn delete(&self, name: &str) -> Result<bool, CliError> {
+            let mut fail = self.fail_delete.lock().unwrap();
+            if fail.as_deref() == Some(name) {
+                *fail = None;
+                return Err(injected());
+            }
+            self.inner.delete(name)
+        }
+        fn names(&self) -> Result<Vec<String>, CliError> {
+            self.inner.names()
+        }
+        fn contains(&self, name: &str) -> Result<bool, CliError> {
+            self.inner.contains(name)
+        }
+        fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError> {
+            if self
+                .fail_rename
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(injected());
+            }
+            self.inner.rename_profile(from, to)
+        }
+        fn remove_profile(&self, name: &str) -> Result<ProfileMove, CliError> {
+            self.inner.remove_profile(name)
+        }
+    }
+
+    fn quiet() -> CommonArgs {
+        CommonArgs {
+            quiet: true,
+            ..CommonArgs::default()
+        }
+    }
+
+    #[test]
+    fn a_remove_that_fails_partway_is_finished_by_running_it_again() {
+        let f = fixture();
+        let flaky = Flaky::new();
+        for n in [vault::SIGNIN, "upload/aa", "upload/bb", "home/signin"] {
+            flaky.write(n, &Secret::new("v")).unwrap();
+        }
+        let mut cfg = Config {
+            channel: Some(crate::config::Channel::default()),
+            ..Config::default()
+        };
+        cfg.profiles
+            .adopt_legacy(name("work"), vault::SIGNIN)
+            .unwrap();
+        cfg.profiles.add(name("home"));
+        f.store.save(&cfg).unwrap();
+        let h = Host {
+            store: &f.store,
+            vault: &flaky,
+            lock: &f.lock,
+            note: &|_| {},
+        };
+        let remove = ProfilesCommand::Remove {
+            name: "work".into(),
+            force: true,
+        };
+        // Fails after the sign-in went, before the ledger did.
+        *flaky.fail_delete.lock().unwrap() = Some("upload/bb".into());
+        assert!(run(&remove, &h, &quiet()).is_err());
+        assert!(!flaky.contains(vault::SIGNIN).unwrap());
+        assert!(f
+            .store
+            .load::<Config>()
+            .unwrap()
+            .profiles
+            .contains(&name("work")));
+        // The same command again finishes it: what is gone already counts.
+        run(&remove, &h, &quiet()).unwrap();
+        assert_eq!(flaky.names().unwrap(), ["home/signin"]);
+        let cfg: Config = f.store.load().unwrap();
+        assert!(!cfg.profiles.contains(&name("work")) && cfg.channel.is_none());
+    }
+
+    #[test]
+    fn a_rename_that_fails_leaves_the_old_name_and_runs_again() {
+        let f = fixture();
+        let flaky = Flaky::new();
+        for n in ["home/signin", "home/upload/aa"] {
+            flaky.write(n, &Secret::new("v")).unwrap();
+        }
+        let mut cfg = Config::default();
+        cfg.profiles.add(name("home"));
+        cfg.profiles.add(name("work"));
+        f.store.save(&cfg).unwrap();
+        let h = Host {
+            store: &f.store,
+            vault: &flaky,
+            lock: &f.lock,
+            note: &|_| {},
+        };
+        // A taken target is refused before anything moves.
+        let taken = ProfilesCommand::Rename {
+            from: "home".into(),
+            to: "work".into(),
+        };
+        assert_eq!(run(&taken, &h, &quiet()).unwrap_err().exit_code(), 2);
+        assert!(flaky.contains("home/signin").unwrap());
+        let rename = ProfilesCommand::Rename {
+            from: "home".into(),
+            to: "own".into(),
+        };
+        flaky
+            .fail_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(run(&rename, &h, &quiet()).is_err());
+        let cfg: Config = f.store.load().unwrap();
+        assert!(cfg.profiles.contains(&name("home")) && !cfg.profiles.contains(&name("own")));
+        run(&rename, &h, &quiet()).unwrap();
+        assert_eq!(flaky.names().unwrap(), ["own/signin", "own/upload/aa"]);
+        let cfg: Config = f.store.load().unwrap();
+        assert!(cfg.profiles.contains(&name("own")) && !cfg.profiles.contains(&name("home")));
+    }
+
     #[test]
     fn names_that_share_a_vault_prefix_are_refused() {
         for cmd in [

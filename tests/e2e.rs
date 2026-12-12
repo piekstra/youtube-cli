@@ -1031,7 +1031,7 @@ fn every_document_reads_as_social_v1() {
 #[test]
 fn the_adopted_profile_uses_the_earlier_sign_in_where_it_is() {
     use pk_cli_config::profile::ProfileName;
-    use youtube::commands::Account;
+    use youtube::commands::ProfileUse;
     let dir = temp_dir();
     // What the CLI kept before profiles: the sign-in at `signin`, the
     // channel at the config's top level, a ledger under `upload/`.
@@ -1051,8 +1051,8 @@ fn the_adopted_profile_uses_the_earlier_sign_in_where_it_is() {
         .adopt_legacy(home.clone(), yvault::SIGNIN)
         .unwrap();
     ctx.store.save(&cfg).unwrap();
-    ctx.account = Some(Account::of(&cfg.profiles, home));
-    let account = ctx.account().unwrap().clone();
+    ctx.profile = Some(ProfileUse::of(&cfg.profiles, home));
+    let account = ctx.profile().unwrap().clone();
     assert_eq!(account.signin, "signin");
     assert_eq!(account.uploads, "upload/");
 
@@ -1062,10 +1062,36 @@ fn the_adopted_profile_uses_the_earlier_sign_in_where_it_is() {
     auth::status_with(&ctx, &StatusArgs { check: true }, &g).unwrap();
     assert_eq!(g.calls(), 1);
     // Profile `work`, never signed in, is still signed out.
-    ctx.account = Some(Account::of(
+    ctx.profile = Some(ProfileUse::of(
         &cfg.profiles,
         ProfileName::parse(TEST_PROFILE).unwrap(),
     ));
     assert_eq!(ctx.channel().unwrap_err().exit_code(), 3);
     assert_eq!(ctx.session(&g).err().unwrap().exit_code(), 3);
+}
+
+#[test]
+fn forget_leaves_a_sign_in_no_profile_has_adopted() {
+    let dir = temp_dir();
+    let (ctx, vault) = signed_in(&dir);
+    // The sign-in kept before profiles, not adopted yet.
+    let tokens = yvault::load_tokens(vault.as_ref(), SIGNIN)
+        .unwrap()
+        .unwrap();
+    yvault::save_tokens(vault.as_ref(), yvault::SIGNIN, &tokens).unwrap();
+    let g = FakeGoogle::new();
+    auth::logout_with(
+        &ctx,
+        &LogoutArgs {
+            keep_grant: true,
+            forget: true,
+        },
+        &g,
+    )
+    .unwrap();
+    // `--forget` took the profile's sign-in and the shared client, and only
+    // those: the earlier sign-in is still there to adopt.
+    assert!(!vault.contains(SIGNIN).unwrap());
+    assert!(vault.read(yvault::CLIENT_SECRET).unwrap().is_none());
+    assert!(vault.contains(yvault::SIGNIN).unwrap());
 }

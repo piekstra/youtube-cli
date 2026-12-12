@@ -203,7 +203,7 @@ pub fn create_doc<T: Transport>(ctx: &Ctx, a: &CreateArgs, t: &T) -> Result<Valu
     let sha = ledger::sha256_file(&d.file)?;
     let details = ledger::sha256_text(&d.resource().to_string());
     let s = ctx.session(t)?;
-    let mut entry = match ledger::load(ctx.vault.as_ref(), &ctx.account()?.uploads, &sha)? {
+    let mut entry = match ledger::load(ctx.vault.as_ref(), &ctx.profile()?.uploads, &sha)? {
         Some(e) if e.video_id.is_some() && !a.again => {
             let id = e.video_id.clone().unwrap_or_default();
             return Err(CliError::Usage(format!(
@@ -248,7 +248,7 @@ pub fn create_doc<T: Transport>(ctx: &Ctx, a: &CreateArgs, t: &T) -> Result<Valu
     entry.video_id = Some(id.clone());
     entry.session = None;
     entry.finished_at = Some(stamp());
-    if let Err(e) = ledger::save(ctx.vault.as_ref(), &ctx.account()?.uploads, &entry) {
+    if let Err(e) = ledger::save(ctx.vault.as_ref(), &ctx.profile()?.uploads, &entry) {
         eprintln!(
             "warning: the video is up ({id}), but the upload ledger was not updated ({}); a \
              rerun of this file would not know it was posted",
@@ -328,7 +328,7 @@ fn send<T: Transport>(
                 let u = upload::open_session(s, &s.upload_base, d)?;
                 entry.session = Some(u.clone());
                 entry.details = Some(ledger::sha256_text(&d.resource().to_string()));
-                ledger::save(ctx.vault.as_ref(), &ctx.account()?.uploads, entry)?;
+                ledger::save(ctx.vault.as_ref(), &ctx.profile()?.uploads, entry)?;
                 u
             }
         };
@@ -484,7 +484,7 @@ pub fn get_doc<T: Transport>(ctx: &Ctx, id: &str, t: &T) -> Result<Value, CliErr
 }
 
 fn uploads(ctx: &Ctx) -> Result<(), CliError> {
-    let (entries, bad) = ledger::all(ctx.vault.as_ref(), &ctx.account()?.uploads)?;
+    let (entries, bad) = ledger::all(ctx.vault.as_ref(), &ctx.profile()?.uploads)?;
     let items: Vec<Value> = entries
         .iter()
         .map(|e| {
@@ -551,12 +551,12 @@ fn forget(ctx: &Ctx, sha: &str, dry_run: bool, force: bool) -> Result<(), CliErr
             ),
         )?;
     }
-    let Some(entry) = ledger::load(ctx.vault.as_ref(), &ctx.account()?.uploads, &sha)? else {
+    let Some(entry) = ledger::load(ctx.vault.as_ref(), &ctx.profile()?.uploads, &sha)? else {
         return Err(CliError::NotFound(format!(
             "the upload ledger has no entry {sha}"
         )));
     };
-    let removed = !dry_run && ledger::remove(ctx.vault.as_ref(), &ctx.account()?.uploads, &sha)?;
+    let removed = !dry_run && ledger::remove(ctx.vault.as_ref(), &ctx.profile()?.uploads, &sha)?;
     let mut doc = json!({
         "sha256": sha,
         "title": entry.title,

@@ -201,7 +201,7 @@ pub fn set_doc<T: Transport>(
         ))
         .with_remedy(format!(
             "`{}` as the channel's owner",
-            ctx.account()?.login()
+            ctx.profile()?.login()
         )));
     }
     let before = Settings::read(&item);

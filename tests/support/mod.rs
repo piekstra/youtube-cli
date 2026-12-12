@@ -19,7 +19,7 @@ use pk_cli_core::{CliError, CommonArgs};
 use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
-use youtube::commands::{Account, Ctx};
+use youtube::commands::{Ctx, ProfileUse};
 use youtube::config::{Channel, Config};
 use youtube::vault::{self, MemoryVault, Vault};
 
@@ -487,12 +487,12 @@ pub fn ctx(dir: &Path) -> (Ctx, Arc<MemoryVault>) {
     let mut cfg = cfg;
     cfg.profiles.add(ProfileName::parse(TEST_PROFILE).unwrap());
     store.save(&cfg).unwrap();
-    let account = Account::of(&cfg.profiles, ProfileName::parse(TEST_PROFILE).unwrap());
+    let profile = ProfileUse::of(&cfg.profiles, ProfileName::parse(TEST_PROFILE).unwrap());
     vault
         .write(vault::CLIENT_SECRET, &Secret::new("test-client-secret"))
         .unwrap();
     let ctx = Ctx {
-        account: Some(account),
+        profile: Some(profile),
         common: CommonArgs {
             json: true,
             quiet: true,
